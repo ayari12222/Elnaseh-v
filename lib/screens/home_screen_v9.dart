@@ -796,7 +796,7 @@ class _HomeScreenV9State extends State<HomeScreenV9>
         if (n.isNotEmpty && !openNames.contains(n)) openNames.add(n);
       }
 
-      final items = >[];
+      final items = [];
       for (final rawFriend in friends) {
         final fName = rawFriend.trim();
         if (fName.isEmpty) continue;
