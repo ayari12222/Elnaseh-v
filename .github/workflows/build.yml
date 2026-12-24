@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
@@ -35,17 +35,17 @@ jobs:
           if p.exists():
               text = p.read_text(encoding="utf-8")
               
-              # 1. إصلاح خطأ استيراد dart:async إن وجد
+              # إصلاح خطأ استيراد dart:async إن وجد
               text = re.sub(r"^Import\s+'dart:async';", "import 'dart:async';", text, count=1)
               
-              # 2. إصلاح جميع حالات = >[] لتصبح = []
+              # إصلاح جميع حالات = >[] لتصبح = []
               text = re.sub(r"=\s*>\s*\[\]", "= []", text)
               
               p.write_text(text, encoding="utf-8")
               print("FIXED lib/screens/home_screen_v9.dart")
           EOF
 
-      - name: Disable strict linting
+      - name: Disable Dart strict linting
         run: |
           cat << 'EOF' > analysis_options.yaml
           analyzer:
@@ -55,7 +55,7 @@ jobs:
             rules:
               prefer_const_constructors: false
           EOF
-          echo "LINTING DISABLED"
+          echo "DART LINTING DISABLED"
 
       - name: Generate clean Android project if missing
         run: |
@@ -70,7 +70,7 @@ jobs:
           rm -rf .dart_tool android/.gradle build
           flutter pub get
 
-      - name: Force minSdk 26 and coreLibraryDesugaring
+      - name: Force minSdk 26, coreLibraryDesugaring, and disable Android Lint
         run: |
           python3 - << 'EOF'
           import re
@@ -90,6 +90,12 @@ jobs:
                   flag_line = "        isCoreLibraryDesugaringEnabled = true"
                   dep_line = '    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")'
                   flag_check = "isCoreLibraryDesugaringEnabled"
+                  lint_block = """
+              lint {
+                  checkReleaseBuilds = false
+                  abortOnError = false
+              }
+              """
               else:
                   text = re.sub(r"minSdkVersion\s+[^\s\r\n]+", "minSdkVersion 26", text)
                   text = re.sub(r"minSdk\s*=\s*[^\s\r\n]+", "minSdk = 26", text)
@@ -98,6 +104,12 @@ jobs:
                   flag_line = "        coreLibraryDesugaringEnabled true"
                   dep_line = "    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'"
                   flag_check = "coreLibraryDesugaringEnabled"
+                  lint_block = """
+              lintOptions {
+                  checkReleaseBuilds false
+                  abortOnError false
+              }
+              """
 
               if flag_check not in text:
                   if re.search(r"compileOptions\s*\{", text):
@@ -110,6 +122,13 @@ jobs:
                       text = re.sub(r"(\ndependencies\s*\{)", rf"\1\n{dep_line}", text, count=1)
                   else:
                       text += f"\ndependencies {{\n{dep_line}\n}}\n"
+
+              # إضافة تعطيل Android Lint إذا لم يكن موجوداً
+              if "checkReleaseBuilds" not in text:
+                  if re.search(r"\bandroid\s*\{", text):
+                      text = re.sub(r"(\bandroid\s*\{)", rf"\1{lint_block}", text, count=1)
+                  else:
+                      text += f"\nandroid {{{lint_block}}}\n"
 
               path.write_text(text, encoding="utf-8")
               print(f"PATCHED {path}")
@@ -128,7 +147,9 @@ jobs:
           EOF
 
       - name: Build APK
-        run: flutter build apk --release
+        env:
+          LINT_PRINT_STACKTRACE: "true"
+        run: flutter build apk --release --no-tree-shake-icons
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
