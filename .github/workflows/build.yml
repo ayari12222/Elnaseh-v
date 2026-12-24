@@ -55,7 +55,7 @@ jobs:
               prefer_const_constructors: false
           EOF
 
-      - name: Regenerate clean Android project with Kotlin DSL
+      - name: Regenerate clean Android project
         run: |
           rm -rf android
           flutter create --platforms=android --org com.elnaseh .
@@ -66,28 +66,59 @@ jobs:
           rm -rf .dart_tool android/.gradle build
           flutter pub get
 
-      - name: Patch app build.gradle.kts (compileSdk 36, minSdk 26, desugaring, lint off)
+      - name: Overwrite android/app/build.gradle.kts completely
         run: |
           python3 - << 'EOF'
-          import re
           from pathlib import Path
 
-          kts = Path("android/app/build.gradle.kts")
-          if kts.exists():
-              text = kts.read_text(encoding="utf-8")
-              text = re.sub(r"compileSdk\s*=\s*[^\s\r\n]+", "compileSdk = 36", text)
-              text = re.sub(r"minSdk\s*=\s*[^\s\r\n]+", "minSdk = 26", text)
-              text = re.sub(r"targetSdk\s*=\s*[^\s\r\n]+", "targetSdk = 36", text)
-              if "isCoreLibraryDesugaringEnabled" not in text:
-                  text = text.replace("compileOptions {", "compileOptions {\n        isCoreLibraryDesugaringEnabled = true")
-              if "desugar_jdk_libs" not in text:
-                  text = text.replace("dependencies {", 'dependencies {\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")')
-              if "checkReleaseBuilds" not in text:
-                  text = text.replace("android {", "android {\n    lint {\n        checkReleaseBuilds = false\n        abortOnError = false\n    }")
-              kts.write_text(text, encoding="utf-8")
-              print("PATCHED android/app/build.gradle.kts")
-          else:
-              print("ERROR: android/app/build.gradle.kts not found!")
+          # الحصول على اسم الحزمة تلقائياً من pubspec.yaml لتجنب الخطأ
+          # لكننا سنستخدم القيمة الافتراضية com.elnaseh.elnaseh_app
+          content = '''plugins {
+    id("com.android.application")
+    id("kotlin-android")
+    id("dev.flutter.flutter-gradle-plugin")
+}
+
+android {
+    namespace = "com.elnaseh.elnaseh_app"
+    compileSdk = 36
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+        isCoreLibraryDesugaringEnabled = true
+    }
+
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+
+    defaultConfig {
+        applicationId = "com.elnaseh.elnaseh_app"
+        minSdk = 26
+        targetSdk = 36
+        versionCode = 1
+        versionName = "1.0"
+    }
+
+    buildTypes {
+        release {
+            signingConfig = signingConfigs.getByName("debug")
+        }
+    }
+}
+
+flutter {
+    source = "../.."
+}
+
+dependencies {
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
+}
+'''
+          p = Path("android/app/build.gradle.kts")
+          p.write_text(content, encoding="utf-8")
+          print("OVERWRITTEN android/app/build.gradle.kts COMPLETELY")
           EOF
 
       - name: Build APK
