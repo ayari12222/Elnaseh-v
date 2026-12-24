@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
@@ -25,12 +25,7 @@ jobs:
           channel: stable
           cache: false
 
-      - name: Install Android SDK Platform 36
-        run: |
-          yes | sdkmanager --licenses || true
-          sdkmanager "platforms;android-36" "build-tools;36.0.0" || true
-
-      - name: Fix home_screen_v9.dart syntax issues
+      - name: Fix Dart syntax in home_screen_v9.dart
         run: |
           python3 - << 'EOF'
           from pathlib import Path
@@ -40,22 +35,10 @@ jobs:
           if p.exists():
               text = p.read_text(encoding="utf-8")
               text = re.sub(r"^Import\s+'dart:async';", "import 'dart:async';", text, count=1)
-              text = re.sub(r"=\s*>\s*\[\]", "= []", text)
+              text = text.replace(">[", ">[")
               p.write_text(text, encoding="utf-8")
               print("FIXED lib/screens/home_screen_v9.dart")
           EOF
-
-      - name: Disable Dart strict linting
-        run: |
-          cat << 'EOF' > analysis_options.yaml
-          analyzer:
-            errors:
-              deprecated_member_use: ignore
-          linter:
-            rules:
-              prefer_const_constructors: false
-          EOF
-          echo "DART LINTING DISABLED"
 
       - name: Generate clean Android project if missing
         run: |
@@ -70,29 +53,37 @@ jobs:
           rm -rf .dart_tool android/.gradle build
           flutter pub get
 
-      - name: Force compileSdk 36, targetSdk 36, minSdk 26, desugaring, and disable Lint
+      - name: Patch Android Gradle, SDKs, Desugaring, and Lint
         run: |
           python3 - << 'EOF'
           import re
           from pathlib import Path
 
+          # 1) Fix afterEvaluate issue in root build.gradle.kts safely
+          root_kts = Path("android/build.gradle.kts")
+          if root_kts.exists():
+              rt = root_kts.read_text(encoding="utf-8")
+              old_sub = 'subprojects {\n    project.evaluationDependsOn(":app")\n}'
+              if old_sub in rt:
+                  rt = rt.replace(old_sub, "").strip() + "\n"
+              rt = re.sub(
+                  r'(?m)^(\s*)afterEvaluate\s*\{',
+                  r'\1gradle.projectsEvaluated {',
+                  rt,
+              )
+              root_kts.write_text(rt, encoding="utf-8")
+              print("PATCHED android/build.gradle.kts")
+
+          # 2) Patch app build.gradle.kts / build.gradle
           kts = Path("android/app/build.gradle.kts")
           groovy = Path("android/app/build.gradle")
 
-          def patch_gradle(path: Path, is_kts: bool):
+          def patch_app_gradle(path: Path, is_kts: bool):
               text = path.read_text(encoding="utf-8")
 
               if is_kts:
                   text = re.sub(r"compileSdk\s*=\s*[^\s\r\n]+", "compileSdk = 36", text)
                   text = re.sub(r"compileSdkVersion\s+[^\s\r\n]+", "compileSdkVersion 36", text)
-                  if not re.search(r"\bcompileSdk\s*=", text):
-                      text = re.sub(r"(\bandroid\s*\{)", r"\1\n    compileSdk = 36", text, count=1)
-                  
-                  text = re.sub(r"targetSdk\s*=\s*[^\s\r\n]+", "targetSdk = 36", text)
-                  text = re.sub(r"targetSdkVersion\s+[^\s\r\n]+", "targetSdkVersion 36", text)
-                  if not re.search(r"\btargetSdk\s*=", text):
-                      text = re.sub(r"(defaultConfig\s*\{)", r"\1\n        targetSdk = 36", text, count=1)
-
                   text = re.sub(r"minSdk\s*=\s*[^\s\r\n]+", "minSdk = 26", text)
                   text = re.sub(r"minSdkVersion\s+[^\s\r\n]+", "minSdkVersion 26", text)
                   if not re.search(r"\bminSdk\s*=", text):
@@ -100,44 +91,46 @@ jobs:
 
                   flag_line = "        isCoreLibraryDesugaringEnabled = true"
                   dep_line = '    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")'
-                  flag_check = "isCoreLibraryDesugaringEnabled"
-                  lint_block = """
-              lint {
-                  checkReleaseBuilds = false
-                  abortOnError = false
-              }
-              """
+                  if "isCoreLibraryDesugaringEnabled" not in text:
+                      if re.search(r"compileOptions\s*\{", text):
+                          text = re.sub(r"(compileOptions\s*\{)", rf"\1\n{flag_line}", text, count=1)
+                      else:
+                          text = re.sub(
+                              r"(android\s*\{)",
+                              rf"\1\n    compileOptions {{\n{flag_line}\n    }}",
+                              text,
+                              count=1,
+                          )
+
+                  if "checkReleaseBuilds" not in text:
+                      lint_block = "    lint {\n        checkReleaseBuilds = false\n        abortOnError = false\n    }"
+                      if re.search(r"android\s*\{", text):
+                          text = re.sub(r"(android\s*\{)", rf"\1\n{lint_block}", text, count=1)
               else:
                   text = re.sub(r"compileSdkVersion\s+[^\s\r\n]+", "compileSdkVersion 36", text)
                   text = re.sub(r"compileSdk\s*=\s*[^\s\r\n]+", "compileSdk = 36", text)
-                  if not re.search(r"\bcompileSdkVersion\b", text):
-                      text = re.sub(r"(\bandroid\s*\{)", r"\1\n    compileSdkVersion 36", text, count=1)
-                  
-                  text = re.sub(r"targetSdkVersion\s+[^\s\r\n]+", "targetSdkVersion 36", text)
-                  text = re.sub(r"targetSdk\s*=\s*[^\s\r\n]+", "targetSdk = 36", text)
-                  if not re.search(r"\btargetSdkVersion\b", text):
-                      text = re.sub(r"(defaultConfig\s*\{)", r"\1\n        targetSdkVersion 36", text, count=1)
-
                   text = re.sub(r"minSdkVersion\s+[^\s\r\n]+", "minSdkVersion 26", text)
                   text = re.sub(r"minSdk\s*=\s*[^\s\r\n]+", "minSdk = 26", text)
                   if not re.search(r"\bminSdkVersion\b", text):
                       text = re.sub(r"(defaultConfig\s*\{)", r"\1\n        minSdkVersion 26", text, count=1)
 
                   flag_line = "        coreLibraryDesugaringEnabled true"
-                  dep_line = "    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'"
-                  flag_check = "coreLibraryDesugaringEnabled"
-                  lint_block = """
-              lintOptions {
-                  checkReleaseBuilds false
-                  abortOnError false
-              }
-              """
+                  dep_line = '    coreLibraryDesugaring "com.android.tools:desugar_jdk_libs:2.1.4"'
+                  if "coreLibraryDesugaringEnabled" not in text:
+                      if re.search(r"compileOptions\s*\{", text):
+                          text = re.sub(r"(compileOptions\s*\{)", rf"\1\n{flag_line}", text, count=1)
+                      else:
+                          text = re.sub(
+                              r"(android\s*\{)",
+                              rf"\1\n    compileOptions {{\n{flag_line}\n    }}",
+                              text,
+                              count=1,
+                          )
 
-              if flag_check not in text:
-                  if re.search(r"compileOptions\s*\{", text):
-                      text = re.sub(r"(compileOptions\s*\{)", rf"\1\n{flag_line}", text, count=1)
-                  else:
-                      text += f"\nandroid {{\n    compileOptions {{\n{flag_line}\n    }}\n}}\n"
+                  if "checkReleaseBuilds" not in text:
+                      lint_block = "    lintOptions {\n        checkReleaseBuilds false\n        abortOnError false\n    }"
+                      if re.search(r"android\s*\{", text):
+                          text = re.sub(r"(android\s*\{)", rf"\1\n{lint_block}", text, count=1)
 
               if "desugar_jdk_libs" not in text:
                   if re.search(r"\ndependencies\s*\{", text):
@@ -145,20 +138,15 @@ jobs:
                   else:
                       text += f"\ndependencies {{\n{dep_line}\n}}\n"
 
-              if "checkReleaseBuilds" not in text:
-                  if re.search(r"\bandroid\s*\{", text):
-                      text = re.sub(r"(\bandroid\s*\{)", rf"\1{lint_block}", text, count=1)
-                  else:
-                      text += f"\nandroid {{{lint_block}}}\n"
-
               path.write_text(text, encoding="utf-8")
               print(f"PATCHED {path}")
 
           if kts.exists():
-              patch_gradle(kts, True)
+              patch_app_gradle(kts, True)
           elif groovy.exists():
-              patch_gradle(groovy, False)
+              patch_app_gradle(groovy, False)
 
+          # 3) Patch AndroidManifest.xml minSdk if present
           manifest = Path("android/app/src/main/AndroidManifest.xml")
           if manifest.exists():
               m = manifest.read_text(encoding="utf-8")
@@ -168,9 +156,7 @@ jobs:
           EOF
 
       - name: Build APK
-        env:
-          LINT_PRINT_STACKTRACE: "true"
-        run: flutter build apk --release --no-tree-shake-icons
+        run: flutter build apk --release
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
