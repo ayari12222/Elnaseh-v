@@ -44,17 +44,6 @@ jobs:
               print("FIXED lib/screens/home_screen_v9.dart")
           EOF
 
-      - name: Disable Dart strict linting
-        run: |
-          cat << 'EOF' > analysis_options.yaml
-          analyzer:
-            errors:
-              deprecated_member_use: ignore
-          linter:
-            rules:
-              prefer_const_constructors: false
-          EOF
-
       - name: Generate clean Android project if missing
         run: |
           if [ ! -f "pubspec.yaml" ]; then
@@ -67,60 +56,24 @@ jobs:
         run: |
           rm -rf .dart_tool android/.gradle build
           flutter pub get
+          flutter pub upgrade --major-versions || true
 
-      - name: Patch app build.gradle (compileSdk 36, minSdk 26, desugaring, lint off)
+      - name: Force desugaring and compileSdk (correctly)
         run: |
           python3 - << 'EOF'
           import re
           from pathlib import Path
           kts = Path("android/app/build.gradle.kts")
-          groovy = Path("android/app/build.gradle")
-
-          def patch(path, is_kts):
-              text = path.read_text(encoding="utf-8")
-              if is_kts:
-                  text = re.sub(r"compileSdk\s*=\s*[^\s\r\n]+", "compileSdk = 36", text)
-                  text = re.sub(r"minSdk\s*=\s*[^\s\r\n]+", "minSdk = 26", text)
-                  if "isCoreLibraryDesugaringEnabled" not in text:
-                      text = text.replace("compileOptions {", "compileOptions {\n        isCoreLibraryDesugaringEnabled = true")
-                  if "desugar_jdk_libs" not in text:
-                      text = text.replace("dependencies {", 'dependencies {\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")')
-                  if "checkReleaseBuilds" not in text:
-                      text = text.replace("android {", "android {\n    lint {\n        checkReleaseBuilds = false\n        abortOnError = false\n    }")
-              else:
-                  text = re.sub(r"compileSdkVersion\s+[^\s\r\n]+", "compileSdkVersion 36", text)
-                  text = re.sub(r"minSdkVersion\s+[^\s\r\n]+", "minSdkVersion 26", text)
-                  if "coreLibraryDesugaringEnabled" not in text:
-                      text = text.replace("compileOptions {", "compileOptions {\n        coreLibraryDesugaringEnabled true")
-                  if "desugar_jdk_libs" not in text:
-                      text = text.replace("dependencies {", "dependencies {\n    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.5'")
-                  if "checkReleaseBuilds" not in text:
-                      text = text.replace("android {", "android {\n    lintOptions {\n        checkReleaseBuilds false\n        abortOnError false\n    }")
-              path.write_text(text, encoding="utf-8")
-              print(f"PATCHED {path}")
-
           if kts.exists():
-              patch(kts, True)
-          elif groovy.exists():
-              patch(groovy, False)
-
-          root = Path("android/build.gradle")
-          root_kts = Path("android/build.gradle.kts")
-          block = '\nsubprojects {\n    project.evaluationDependsOn(":app")\n}\n'
-          if root.exists():
-              t = root.read_text(encoding="utf-8")
-              t = re.sub(r"subprojects\s*\{[^}]*afterEvaluate[^}]*\}", "", t, flags=re.DOTALL)
-              if "evaluationDependsOn" not in t:
-                  t += block
-              root.write_text(t, encoding="utf-8")
-              print("FIXED android/build.gradle")
-          elif root_kts.exists():
-              t = root_kts.read_text(encoding="utf-8")
-              t = re.sub(r"subprojects\s*\{[^}]*afterEvaluate[^}]*\}", "", t, flags=re.DOTALL)
-              if "evaluationDependsOn" not in t:
-                  t += block
-              root_kts.write_text(t, encoding="utf-8")
-              print("FIXED android/build.gradle.kts")
+              text = kts.read_text(encoding="utf-8")
+              # Ensure desugaring enabled
+              if "isCoreLibraryDesugaringEnabled" not in text:
+                  text = text.replace("compileOptions {", "compileOptions {\n        isCoreLibraryDesugaringEnabled = true")
+              # Ensure dependency exists
+              if "coreLibraryDesugaring(" not in text:
+                  text = text.replace("dependencies {", 'dependencies {\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")')
+              kts.write_text(text, encoding="utf-8")
+              print("PATCHED android/app/build.gradle.kts")
           EOF
 
       - name: Build APK
