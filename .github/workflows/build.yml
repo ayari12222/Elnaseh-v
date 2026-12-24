@@ -43,32 +43,44 @@ jobs:
 
       - name: Enable core library desugaring
         run: |
-          python3 -c '
+          python3 - << 'EOF'
           import re
           from pathlib import Path
 
-          gradle_kts = Path("android/app/build.gradle.kts")
-          gradle_groovy = Path("android/app/build.gradle")
+          kts = Path("android/app/build.gradle.kts")
+          groovy = Path("android/app/build.gradle")
 
-          if gradle_kts.exists():
-              s = gradle_kts.read_text()
-              if "isCoreLibraryDesugaringEnabled" not in s:
-                  s = re.sub(r"(compileOptions\s*\{)", r"\1\n        isCoreLibraryDesugaringEnabled = true", s, count=1)
-              if "desugar_jdk_libs" not in s:
-                  s = re.sub(r"(dependencies\s*\{)", r"\1\n    coreLibraryDesugaring(\"com.android.tools:desugar_jdk_libs:2.1.4\")", s, count=1)
-              gradle_kts.write_text(s)
-              print("Updated build.gradle.kts")
-          elif gradle_groovy.exists():
-              s = gradle_groovy.read_text()
-              if "coreLibraryDesugaringEnabled" not in s:
-                  s = re.sub(r"(compileOptions\s*\{)", r"\1\n        coreLibraryDesugaringEnabled true", s, count=1)
-              if "desugar_jdk_libs" not in s:
-                  s = re.sub(r"(dependencies\s*\{)", r"\1\n    coreLibraryDesugaring \"com.android.tools:desugar_jdk_libs:2.1.4\"", s, count=1)
-              gradle_groovy.write_text(s)
-              print("Updated build.gradle")
+          if kts.exists():
+              text = kts.read_text(encoding="utf-8")
+              if "isCoreLibraryDesugaringEnabled" not in text:
+                  if re.search(r"compileOptions\s*\{", text):
+                      text = re.sub(r"(compileOptions\s*\{)", r"\1\n        isCoreLibraryDesugaringEnabled = true", text, count=1)
+                  else:
+                      text += "\nandroid {\n    compileOptions {\n        isCoreLibraryDesugaringEnabled = true\n    }\n}\n"
+              if "desugar_jdk_libs" not in text:
+                  if re.search(r"dependencies\s*\{", text):
+                      text = re.sub(r"(dependencies\s*\{)", r'\1\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")', text, count=1)
+                  else:
+                      text += '\ndependencies {\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")\n}\n'
+              kts.write_text(text, encoding="utf-8")
+              print("PATCHED build.gradle.kts")
+          elif groovy.exists():
+              text = groovy.read_text(encoding="utf-8")
+              if "coreLibraryDesugaringEnabled" not in text:
+                  if re.search(r"compileOptions\s*\{", text):
+                      text = re.sub(r"(compileOptions\s*\{)", r"\1\n        coreLibraryDesugaringEnabled true", text, count=1)
+                  else:
+                      text += "\nandroid {\n    compileOptions {\n        coreLibraryDesugaringEnabled true\n    }\n}\n"
+              if "desugar_jdk_libs" not in text:
+                  if re.search(r"dependencies\s*\{", text):
+                      text = re.sub(r"(dependencies\s*\{)", r"\1\n    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'", text, count=1)
+                  else:
+                      text += "\ndependencies {\n    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'\n}\n"
+              groovy.write_text(text, encoding="utf-8")
+              print("PATCHED build.gradle")
           else:
-              print("No build.gradle file found")
-          '
+              print("NO_GRADLE_FILE")
+          EOF
 
       - name: Build APK
         run: flutter build apk --release
