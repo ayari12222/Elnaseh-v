@@ -25,6 +25,11 @@ jobs:
           channel: stable
           cache: false
 
+      - name: Install Android SDK Platform 35
+        run: |
+          yes | sdkmanager --licenses || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" || true
+
       - name: Fix home_screen_v9.dart syntax issues
         run: |
           python3 - << 'EOF'
@@ -70,7 +75,7 @@ jobs:
           rm -rf .dart_tool android/.gradle build
           flutter pub get
 
-      - name: Force minSdk 26, coreLibraryDesugaring, and disable Android Lint
+      - name: Force compileSdk 35, minSdk 26, desugaring, and disable Lint
         run: |
           python3 - << 'EOF'
           import re
@@ -83,10 +88,21 @@ jobs:
               text = path.read_text(encoding="utf-8")
 
               if is_kts:
+                  # إجبار compileSdk و targetSdk على 35
+                  text = re.sub(r"compileSdk\s*=\s*[^\s\r\n]+", "compileSdk = 35", text)
+                  text = re.sub(r"compileSdkVersion\s+[^\s\r\n]+", "compileSdkVersion 35", text)
+                  if "compileSdk" not in text:
+                      text = re.sub(r"(\bandroid\s*\{)", r"\1\n    compileSdk = 35", text, count=1)
+                  
+                  text = re.sub(r"targetSdk\s*=\s*[^\s\r\n]+", "targetSdk = 35", text)
+                  text = re.sub(r"targetSdkVersion\s+[^\s\r\n]+", "targetSdkVersion 35", text)
+
+                  # إجبار minSdk على 26
                   text = re.sub(r"minSdk\s*=\s*[^\s\r\n]+", "minSdk = 26", text)
                   text = re.sub(r"minSdkVersion\s+[^\s\r\n]+", "minSdkVersion 26", text)
                   if not re.search(r"\bminSdk\s*=", text):
                       text = re.sub(r"(defaultConfig\s*\{)", r"\1\n        minSdk = 26", text, count=1)
+
                   flag_line = "        isCoreLibraryDesugaringEnabled = true"
                   dep_line = '    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")'
                   flag_check = "isCoreLibraryDesugaringEnabled"
@@ -97,10 +113,21 @@ jobs:
               }
               """
               else:
+                  # إجبار compileSdk و targetSdk على 35
+                  text = re.sub(r"compileSdkVersion\s+[^\s\r\n]+", "compileSdkVersion 35", text)
+                  text = re.sub(r"compileSdk\s*=\s*[^\s\r\n]+", "compileSdk = 35", text)
+                  if "compileSdk" not in text:
+                      text = re.sub(r"(\bandroid\s*\{)", r"\1\n    compileSdkVersion 35", text, count=1)
+                  
+                  text = re.sub(r"targetSdkVersion\s+[^\s\r\n]+", "targetSdkVersion 35", text)
+                  text = re.sub(r"targetSdk\s*=\s*[^\s\r\n]+", "targetSdk = 35", text)
+
+                  # إجبار minSdk على 26
                   text = re.sub(r"minSdkVersion\s+[^\s\r\n]+", "minSdkVersion 26", text)
                   text = re.sub(r"minSdk\s*=\s*[^\s\r\n]+", "minSdk = 26", text)
                   if not re.search(r"\bminSdkVersion\b", text):
                       text = re.sub(r"(defaultConfig\s*\{)", r"\1\n        minSdkVersion 26", text, count=1)
+
                   flag_line = "        coreLibraryDesugaringEnabled true"
                   dep_line = "    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'"
                   flag_check = "coreLibraryDesugaringEnabled"
@@ -123,7 +150,6 @@ jobs:
                   else:
                       text += f"\ndependencies {{\n{dep_line}\n}}\n"
 
-              # إضافة تعطيل Android Lint إذا لم يكن موجوداً
               if "checkReleaseBuilds" not in text:
                   if re.search(r"\bandroid\s*\{", text):
                       text = re.sub(r"(\bandroid\s*\{)", rf"\1{lint_block}", text, count=1)
@@ -137,6 +163,44 @@ jobs:
               patch_gradle(kts, True)
           elif groovy.exists():
               patch_gradle(groovy, False)
+
+          # إجبار جميع الإضافات الفرعية (subprojects) على compileSdk 35
+          root_gradle = Path("android/build.gradle")
+          root_gradle_kts = Path("android/build.gradle.kts")
+          
+          subprojects_block_groovy = """
+          subprojects {
+              afterEvaluate { project ->
+                  if (project.hasProperty('android')) {
+                      project.android {
+                          compileSdkVersion 35
+                      }
+                  }
+              }
+          }
+          """
+          subprojects_block_kts = """
+          subprojects {
+              afterEvaluate {
+                  if (project.extensions.findByName("android") != null) {
+                      project.extensions.configure<com.android.build.gradle.BaseExtension>("android") {
+                          compileSdkVersion(35)
+                      }
+                  }
+              }
+          }
+          """
+
+          if root_gradle.exists():
+              rg_text = root_gradle.read_text(encoding="utf-8")
+              if "subprojects {" not in rg_text:
+                  root_gradle.write_text(rg_text + "\n" + subprojects_block_groovy, encoding="utf-8")
+                  print("PATCHED android/build.gradle with subprojects compileSdk 35")
+          elif root_gradle_kts.exists():
+              rg_text = root_gradle_kts.read_text(encoding="utf-8")
+              if "subprojects {" not in rg_text:
+                  root_gradle_kts.write_text(rg_text + "\n" + subprojects_block_kts, encoding="utf-8")
+                  print("PATCHED android/build.gradle.kts with subprojects compileSdk 35")
 
           manifest = Path("android/app/src/main/AndroidManifest.xml")
           if manifest.exists():
