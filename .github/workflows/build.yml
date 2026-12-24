@@ -23,7 +23,7 @@ jobs:
         uses: subosito/flutter-action@v2
         with:
           channel: stable
-          cache: true
+          cache: false
 
       - name: Generate clean Android project if missing
         run: |
@@ -33,13 +33,13 @@ jobs:
             flutter create --platforms=android .
           fi
 
-      - name: Verify pubspec.yaml exists
+      - name: Clean and install dependencies
         run: |
-          ls -la pubspec.yaml
-          grep -n "dependencies:" -A 5 pubspec.yaml || true
+          rm -rf .dart_tool android/.gradle build
+          flutter pub get
 
-      - name: Install dependencies
-        run: flutter pub get
+      - name: Refresh Android plugin registration
+        run: flutter create --platforms=android .
 
       - name: Enable core library desugaring
         run: |
@@ -68,10 +68,7 @@ jobs:
                   if re.search(r"compileOptions\s*\{", text):
                       text = re.sub(r"(compileOptions\s*\{)", rf"\1\n{flag_line}", text, count=1)
                   else:
-                      android_block = (
-                          f"\nandroid {{\n    compileOptions {{\n{flag_line}\n    }}\n}}\n"
-                      )
-                      text += android_block
+                      text += f"\nandroid {{\n    compileOptions {{\n{flag_line}\n    }}\n}}\n"
 
               if "desugar_jdk_libs" not in text:
                   if re.search(r"\ndependencies\s*\{", text):
@@ -81,16 +78,11 @@ jobs:
 
               path.write_text(text, encoding="utf-8")
               print(f"PATCHED {path}")
-              for line in text.splitlines():
-                  if "Desugaring" in line or "desugar_jdk_libs" in line or "dependencies {" in line:
-                      print("  ", line)
 
           if kts.exists():
               patch_gradle(kts, True)
           elif groovy.exists():
               patch_gradle(groovy, False)
-          else:
-              print("NO_GRADLE_FILE")
           EOF
 
       - name: Build APK
