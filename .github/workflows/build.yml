@@ -66,90 +66,28 @@ jobs:
           rm -rf .dart_tool android/.gradle build
           flutter pub get
 
-      - name: Force all subprojects (plugins) to compileSdk 36
-        run: |
-          python3 - << 'EOF'
-          from pathlib import Path
-
-          groovy_block = """
-          subprojects {
-              afterEvaluate { project ->
-                  if (project.hasProperty('android')) {
-                      project.android {
-                          compileSdkVersion 36
-                      }
-                  }
-              }
-          }
-          """
-
-          kts_block = """
-          subprojects {
-              afterEvaluate {
-                  if (extensions.findByName("android") != null) {
-                      extensions.configure<com.android.build.gradle.BaseExtension>("android") {
-                          compileSdkVersion(36)
-                      }
-                  }
-              }
-          }
-          """
-
-          root_groovy = Path("android/build.gradle")
-          root_kts = Path("android/build.gradle.kts")
-
-          if root_kts.exists():
-              text = root_kts.read_text(encoding="utf-8")
-              if "compileSdkVersion(36)" not in text:
-                  root_kts.write_text(text + "\n" + kts_block, encoding="utf-8")
-                  print("PATCHED android/build.gradle.kts with subprojects compileSdk 36")
-          elif root_groovy.exists():
-              text = root_groovy.read_text(encoding="utf-8")
-              if "compileSdkVersion 36" not in text:
-                  root_groovy.write_text(text + "\n" + groovy_block, encoding="utf-8")
-                  print("PATCHED android/build.gradle with subprojects compileSdk 36")
-          else:
-              print("WARNING: root build.gradle not found!")
-          EOF
-
-      - name: Patch app build.gradle (compileSdk 36, minSdk 26, desugaring, lint off)
+      - name: Patch app build.gradle.kts (compileSdk 36, minSdk 26, desugaring, lint off)
         run: |
           python3 - << 'EOF'
           import re
           from pathlib import Path
 
           kts = Path("android/app/build.gradle.kts")
-          groovy = Path("android/app/build.gradle")
-
-          def patch(path, is_kts):
-              text = path.read_text(encoding="utf-8")
-              if is_kts:
-                  text = re.sub(r"compileSdk\s*=\s*[^\s\r\n]+", "compileSdk = 36", text)
-                  text = re.sub(r"minSdk\s*=\s*[^\s\r\n]+", "minSdk = 26", text)
-                  text = re.sub(r"targetSdk\s*=\s*[^\s\r\n]+", "targetSdk = 36", text)
-                  if "isCoreLibraryDesugaringEnabled" not in text:
-                      text = text.replace("compileOptions {", "compileOptions {\n        isCoreLibraryDesugaringEnabled = true")
-                  if "desugar_jdk_libs" not in text:
-                      text = text.replace("dependencies {", 'dependencies {\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")')
-                  if "checkReleaseBuilds" not in text:
-                      text = text.replace("android {", "android {\n    lint {\n        checkReleaseBuilds = false\n        abortOnError = false\n    }")
-              else:
-                  text = re.sub(r"compileSdkVersion\s+[^\s\r\n]+", "compileSdkVersion 36", text)
-                  text = re.sub(r"minSdkVersion\s+[^\s\r\n]+", "minSdkVersion 26", text)
-                  text = re.sub(r"targetSdkVersion\s+[^\s\r\n]+", "targetSdkVersion 36", text)
-                  if "coreLibraryDesugaringEnabled" not in text:
-                      text = text.replace("compileOptions {", "compileOptions {\n        coreLibraryDesugaringEnabled true")
-                  if "desugar_jdk_libs" not in text:
-                      text = text.replace("dependencies {", "dependencies {\n    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.5'")
-                  if "checkReleaseBuilds" not in text:
-                      text = text.replace("android {", "android {\n    lintOptions {\n        checkReleaseBuilds false\n        abortOnError false\n    }")
-              path.write_text(text, encoding="utf-8")
-              print(f"PATCHED {path}")
-
           if kts.exists():
-              patch(kts, True)
-          elif groovy.exists():
-              patch(groovy, False)
+              text = kts.read_text(encoding="utf-8")
+              text = re.sub(r"compileSdk\s*=\s*[^\s\r\n]+", "compileSdk = 36", text)
+              text = re.sub(r"minSdk\s*=\s*[^\s\r\n]+", "minSdk = 26", text)
+              text = re.sub(r"targetSdk\s*=\s*[^\s\r\n]+", "targetSdk = 36", text)
+              if "isCoreLibraryDesugaringEnabled" not in text:
+                  text = text.replace("compileOptions {", "compileOptions {\n        isCoreLibraryDesugaringEnabled = true")
+              if "desugar_jdk_libs" not in text:
+                  text = text.replace("dependencies {", 'dependencies {\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")')
+              if "checkReleaseBuilds" not in text:
+                  text = text.replace("android {", "android {\n    lint {\n        checkReleaseBuilds = false\n        abortOnError = false\n    }")
+              kts.write_text(text, encoding="utf-8")
+              print("PATCHED android/app/build.gradle.kts")
+          else:
+              print("ERROR: android/app/build.gradle.kts not found!")
           EOF
 
       - name: Build APK
