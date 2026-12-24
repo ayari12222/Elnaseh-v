@@ -33,18 +33,12 @@ jobs:
             flutter create --platforms=android .
           fi
 
-      - name: Inspect key dependencies
+      - name: Clean cache and resolve dependencies
         run: |
-          grep -E "workmanager|flutter_local_notifications|firebase_" pubspec.yaml || true
+          rm -rf .dart_tool android/.gradle build
           flutter pub get
-          grep -A 3 '"name": "workmanager"' .dart_tool/package_config.json || true
 
-      - name: Refresh Android plugin registration
-        run: |
-          rm -rf android/app/src/main/java/io/flutter/plugins/GeneratedPluginRegistrant.java
-          flutter create --platforms=android .
-
-      - name: Enable core library desugaring
+      - name: Patch Android Gradle (minSdk 26 + desugaring)
         run: |
           python3 - << 'EOF'
           import re
@@ -55,17 +49,19 @@ jobs:
 
           def patch_gradle(path: Path, is_kts: bool):
               text = path.read_text(encoding="utf-8")
-              dep_line = (
-                  '    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")'
-                  if is_kts
-                  else "    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'"
-              )
-              flag_line = (
-                  "        isCoreLibraryDesugaringEnabled = true"
-                  if is_kts
-                  else "        coreLibraryDesugaringEnabled true"
-              )
-              flag_check = "isCoreLibraryDesugaringEnabled" if is_kts else "coreLibraryDesugaringEnabled"
+
+              if is_kts:
+                  text = re.sub(r"minSdk\s*=\s*\d+", "minSdk = 26", text)
+                  text = re.sub(r"minSdkVersion\s+\d+", "minSdkVersion 26", text)
+                  flag_line = "        isCoreLibraryDesugaringEnabled = true"
+                  dep_line = '    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")'
+                  flag_check = "isCoreLibraryDesugaringEnabled"
+              else:
+                  text = re.sub(r"minSdkVersion\s+\d+", "minSdkVersion 26", text)
+                  text = re.sub(r"minSdk\s*=\s*\d+", "minSdk = 26", text)
+                  flag_line = "        coreLibraryDesugaringEnabled true"
+                  dep_line = "    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'"
+                  flag_check = "coreLibraryDesugaringEnabled"
 
               if flag_check not in text:
                   if re.search(r"compileOptions\s*\{", text):
