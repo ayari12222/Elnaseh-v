@@ -1,0 +1,91 @@
+name: elnaseh_app
+description: تطبيق الناصح للتواصل بدون إنترنت
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.0.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  # المكتبات الأساسية
+  audioplayers: ^6.0.0
+  record: ^6.0.0
+  torch_light: ^1.1.0
+  vibration: ^2.0.0
+  share_plus: ^7.2.0
+  image_gallery_saver_plus: ^4.0.1
+  supabase_flutter: ^2.5.0
+  font_awesome_flutter: ^10.7.0
+  permission_handler: ^11.3.1
+  noise_meter: ^5.0.1
+  connectivity_plus: ^6.0.5
+
+  # مكتبات الخلفية والمنبهات
+  flutter_background_service: ^5.1.0
+  android_alarm_manager_plus: ^4.0.4
+  flutter_local_notifications: ^17.2.4
+
+  shared_preferences: ^2.3.3
+  sensors_plus: ^6.0.0
+  nearby_connections: ^4.3.0
+  geolocator: ^12.0.0
+  geocoding: ^3.0.0
+  url_launcher: ^6.3.0
+  flutter_blue_plus: ^2.2.1
+  flutter_mesh_network: ^0.1.3
+  encrypt: ^5.0.3
+  flutter_secure_storage: ^9.2.2
+
+  # قاعدة البيانات والـ Mesh
+  sqflite: ^2.3.3
+  path: ^1.9.0
+  crypto: ^3.0.3
+
+  # المنصة الإعلامية (Firebase)
+  firebase_core: ^3.6.0
+  cloud_firestore: ^5.4.4
+  firebase_auth: ^5.3.1
+  image_picker: ^1.0.7
+  firebase_storage: ^12.3.2
+
+  # استوديو النشر (Post Studio)
+  screenshot: ^3.0.0
+  google_fonts: ^6.1.0
+  flutter_colorpicker: ^1.0.3
+
+  # رفع الصور (Cloudinary)
+  cloudinary_public: ^0.23.1
+  http: ^1.2.2
+
+  # الخريطة (Radar Mini-Map)
+  flutter_map: ^6.1.0
+  latlong2: ^0.9.0
+
+  # البطارية والملفات المؤقتة
+  battery_plus: ^6.0.0
+  path_provider: ^2.1.2
+
+  # الأمان: Ed25519 + X25519 + UUID v4
+  cryptography: ^2.7.0
+  uuid: ^4.5.0
+
+  # إضافات نظام DMS المتقدم
+  workmanager: ^0.5.2
+  device_info_plus: ^10.1.2
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^3.0.0
+
+dependency_overrides:
+  path: ^1.9.1
+  plugin_platform_interface: ^2.1.8
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/war-alarm-sound-long.mp3
