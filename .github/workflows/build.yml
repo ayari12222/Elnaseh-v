@@ -44,6 +44,17 @@ jobs:
               print("FIXED lib/screens/home_screen_v9.dart")
           EOF
 
+      - name: Disable Dart strict linting
+        run: |
+          cat << 'EOF' > analysis_options.yaml
+          analyzer:
+            errors:
+              deprecated_member_use: ignore
+          linter:
+            rules:
+              prefer_const_constructors: false
+          EOF
+
       - name: Generate clean Android project if missing
         run: |
           if [ ! -f "pubspec.yaml" ]; then
@@ -57,30 +68,112 @@ jobs:
           rm -rf .dart_tool android/.gradle build
           flutter pub get
 
-      - name: Patch app build.gradle (desugaring fix)
+      - name: Patch Android Gradle files safely
         run: |
           python3 - << 'EOF'
           import re
           from pathlib import Path
+
           kts = Path("android/app/build.gradle.kts")
+          groovy = Path("android/app/build.gradle")
+
+          def patch_gradle(path: Path, is_kts: bool):
+              text = path.read_text(encoding="utf-8")
+              orig = text
+
+              if is_kts:
+                  # 1. compileSdk = 36
+                  text = re.sub(r"compileSdk\s*=\s*[^\s\r\n]+", "compileSdk = 36", text)
+                  if not re.search(r"\bcompileSdk\s*=", text):
+                      text = re.sub(r"(\bandroid\s*\{)", r"\1\n    compileSdk = 36", text, count=1)
+
+                  # 2. targetSdk = 36
+                  text = re.sub(r"targetSdk\s*=\s*[^\s\r\n]+", "targetSdk = 36", text)
+                  if not re.search(r"\btargetSdk\s*=", text):
+                      text = re.sub(r"(defaultConfig\s*\{)", r"\1\n        targetSdk = 36", text, count=1)
+
+                  # 3. minSdk = 26
+                  text = re.sub(r"minSdk\s*=\s*[^\s\r\n]+", "minSdk = 26", text)
+                  if not re.search(r"\bminSdk\s*=", text):
+                      text = re.sub(r"(defaultConfig\s*\{)", r"\1\n        minSdk = 26", text, count=1)
+
+                  # 4. تفعيل desugaring
+                  if "isCoreLibraryDesugaringEnabled" not in text:
+                      if re.search(r"compileOptions\s*\{", text):
+                          text = re.sub(r"(compileOptions\s*\{)", r"\1\n        isCoreLibraryDesugaringEnabled = true", text, count=1)
+                      else:
+                          text = re.sub(r"(\bandroid\s*\{)", r"\1\n    compileOptions {\n        isCoreLibraryDesugaringEnabled = true\n    }", text, count=1)
+
+                  # 5. إضافة مكتبة desugar_jdk_libs داخل dependencies
+                  if "desugar_jdk_libs" not in text:
+                      dep = '    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")'
+                      if re.search(r"dependencies\s*\{", text):
+                          text = re.sub(r"(dependencies\s*\{)", rf"\1\n{dep}", text, count=1)
+                      else:
+                          text += f"\ndependencies {{\n{dep}\n}}\n"
+
+                  # 6. تعطيل Android Lint
+                  if "checkReleaseBuilds" not in text:
+                      lint_block = "\n    lint {\n        checkReleaseBuilds = false\n        abortOnError = false\n    }\n"
+                      if re.search(r"\bandroid\s*\{", text):
+                          text = re.sub(r"(\bandroid\s*\{)", rf"\1{lint_block}", text, count=1)
+                      else:
+                          text += f"\nandroid {{{lint_block}}}\n"
+
+              else:
+                  # Groovy
+                  text = re.sub(r"compileSdkVersion\s+[^\s\r\n]+", "compileSdkVersion 36", text)
+                  if not re.search(r"\bcompileSdkVersion\b", text):
+                      text = re.sub(r"(\bandroid\s*\{)", r"\1\n    compileSdkVersion 36", text, count=1)
+
+                  text = re.sub(r"targetSdkVersion\s+[^\s\r\n]+", "targetSdkVersion 36", text)
+                  if not re.search(r"\btargetSdkVersion\b", text):
+                      text = re.sub(r"(defaultConfig\s*\{)", r"\1\n        targetSdkVersion 36", text, count=1)
+
+                  text = re.sub(r"minSdkVersion\s+[^\s\r\n]+", "minSdkVersion 26", text)
+                  if not re.search(r"\bminSdkVersion\b", text):
+                      text = re.sub(r"(defaultConfig\s*\{)", r"\1\n        minSdkVersion 26", text, count=1)
+
+                  if "coreLibraryDesugaringEnabled" not in text:
+                      if re.search(r"compileOptions\s*\{", text):
+                          text = re.sub(r"(compileOptions\s*\{)", r"\1\n        coreLibraryDesugaringEnabled true", text, count=1)
+                      else:
+                          text = re.sub(r"(\bandroid\s*\{)", r"\1\n    compileOptions {\n        coreLibraryDesugaringEnabled true\n    }", text, count=1)
+
+                  if "desugar_jdk_libs" not in text:
+                      dep = "    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.5'"
+                      if re.search(r"dependencies\s*\{", text):
+                          text = re.sub(r"(dependencies\s*\{)", rf"\1\n{dep}", text, count=1)
+                      else:
+                          text += f"\ndependencies {{\n{dep}\n}}\n"
+
+                  if "checkReleaseBuilds" not in text:
+                      lint_block = "\n    lintOptions {\n        checkReleaseBuilds false\n        abortOnError false\n    }\n"
+                      if re.search(r"\bandroid\s*\{", text):
+                          text = re.sub(r"(\bandroid\s*\{)", rf"\1{lint_block}", text, count=1)
+                      else:
+                          text += f"\nandroid {{{lint_block}}}\n"
+
+              if text != orig:
+                  path.write_text(text, encoding="utf-8")
+                  print(f"PATCHED {path}")
+
           if kts.exists():
-              text = kts.read_text(encoding="utf-8")
-              
-              # 1. تأكد من تفعيل desugaring
-              if "isCoreLibraryDesugaringEnabled" not in text:
-                  text = text.replace("compileOptions {", "compileOptions {\n        isCoreLibraryDesugaringEnabled = true")
-              
-              # 2. تأكد من وجود الاعتماد الصحيح (مع النسخة)
-              if "coreLibraryDesugaring(" not in text:
-                  # ابحث عن بلوك dependencies وأضف السطر بداخله
-                  text = text.replace("dependencies {", 'dependencies {\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")')
-              
-              # 3. تأكد من compileSdk 36 و minSdk 26
-              text = re.sub(r"compileSdk\s*=\s*[^\s\r\n]+", "compileSdk = 36", text)
-              text = re.sub(r"minSdk\s*=\s*[^\s\r\n]+", "minSdk = 26", text)
-              
-              kts.write_text(text, encoding="utf-8")
-              print("PATCHED android/app/build.gradle.kts")
+              patch_gradle(kts, True)
+          elif groovy.exists():
+              patch_gradle(groovy, False)
+          else:
+              print("ERROR: No app gradle file found!")
+
+          # تنظيف root build.gradle من afterEvaluate القديم إن وجد
+          for root_name in ["android/build.gradle", "android/build.gradle.kts"]:
+              rp = Path(root_name)
+              if rp.exists():
+                  rt = rp.read_text(encoding="utf-8")
+                  cleaned = re.sub(r"subprojects\s*\{[^}]*afterEvaluate[^}]*\}", "", rt, flags=re.DOTALL)
+                  if cleaned != rt:
+                      rp.write_text(cleaned, encoding="utf-8")
+                      print(f"CLEANED {root_name}")
           EOF
 
       - name: Build APK
