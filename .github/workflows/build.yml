@@ -55,20 +55,58 @@ jobs:
               prefer_const_constructors: false
           EOF
 
-      - name: Generate clean Android project if missing
-        run: |
-          if [ ! -f "pubspec.yaml" ]; then
-            flutter create --org com.elnaseh --project-name elnaseh_app --platforms=android .
-          elif [ ! -d "android/app/src/main" ]; then
-            flutter create --platforms=android .
-          fi
-
       - name: Clean cache and resolve dependencies
         run: |
           rm -rf .dart_tool android/.gradle build
           flutter pub get
 
-      - name: Patch Android Gradle files safely
+      - name: Force all subprojects (plugins) to compileSdk 36
+        run: |
+          python3 - << 'EOF'
+          from pathlib import Path
+
+          groovy_block = """
+          subprojects {
+              afterEvaluate { project ->
+                  if (project.hasProperty('android')) {
+                      project.android {
+                          compileSdkVersion 36
+                      }
+                  }
+              }
+          }
+          """
+
+          kts_block = """
+          subprojects {
+              afterEvaluate {
+                  if (extensions.findByName("android") != null) {
+                      extensions.configure<com.android.build.gradle.BaseExtension>("android") {
+                          compileSdkVersion(36)
+                      }
+                  }
+              }
+          }
+          """
+
+          root_groovy = Path("android/build.gradle")
+          root_kts = Path("android/build.gradle.kts")
+
+          if root_kts.exists():
+              text = root_kts.read_text(encoding="utf-8")
+              if "compileSdkVersion(36)" not in text:
+                  root_kts.write_text(text + "\n" + kts_block, encoding="utf-8")
+                  print("PATCHED android/build.gradle.kts with subprojects compileSdk 36")
+          elif root_groovy.exists():
+              text = root_groovy.read_text(encoding="utf-8")
+              if "compileSdkVersion 36" not in text:
+                  root_groovy.write_text(text + "\n" + groovy_block, encoding="utf-8")
+                  print("PATCHED android/build.gradle with subprojects compileSdk 36")
+          else:
+              print("WARNING: root build.gradle not found!")
+          EOF
+
+      - name: Patch app build.gradle (compileSdk 36, minSdk 26, desugaring, lint off)
         run: |
           python3 - << 'EOF'
           import re
@@ -77,103 +115,33 @@ jobs:
           kts = Path("android/app/build.gradle.kts")
           groovy = Path("android/app/build.gradle")
 
-          def patch_gradle(path: Path, is_kts: bool):
+          def patch(path, is_kts):
               text = path.read_text(encoding="utf-8")
-              orig = text
-
               if is_kts:
-                  # 1. compileSdk = 36
                   text = re.sub(r"compileSdk\s*=\s*[^\s\r\n]+", "compileSdk = 36", text)
-                  if not re.search(r"\bcompileSdk\s*=", text):
-                      text = re.sub(r"(\bandroid\s*\{)", r"\1\n    compileSdk = 36", text, count=1)
-
-                  # 2. targetSdk = 36
-                  text = re.sub(r"targetSdk\s*=\s*[^\s\r\n]+", "targetSdk = 36", text)
-                  if not re.search(r"\btargetSdk\s*=", text):
-                      text = re.sub(r"(defaultConfig\s*\{)", r"\1\n        targetSdk = 36", text, count=1)
-
-                  # 3. minSdk = 26
                   text = re.sub(r"minSdk\s*=\s*[^\s\r\n]+", "minSdk = 26", text)
-                  if not re.search(r"\bminSdk\s*=", text):
-                      text = re.sub(r"(defaultConfig\s*\{)", r"\1\n        minSdk = 26", text, count=1)
-
-                  # 4. تفعيل desugaring
                   if "isCoreLibraryDesugaringEnabled" not in text:
-                      if re.search(r"compileOptions\s*\{", text):
-                          text = re.sub(r"(compileOptions\s*\{)", r"\1\n        isCoreLibraryDesugaringEnabled = true", text, count=1)
-                      else:
-                          text = re.sub(r"(\bandroid\s*\{)", r"\1\n    compileOptions {\n        isCoreLibraryDesugaringEnabled = true\n    }", text, count=1)
-
-                  # 5. إضافة مكتبة desugar_jdk_libs داخل dependencies
+                      text = text.replace("compileOptions {", "compileOptions {\n        isCoreLibraryDesugaringEnabled = true")
                   if "desugar_jdk_libs" not in text:
-                      dep = '    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")'
-                      if re.search(r"dependencies\s*\{", text):
-                          text = re.sub(r"(dependencies\s*\{)", rf"\1\n{dep}", text, count=1)
-                      else:
-                          text += f"\ndependencies {{\n{dep}\n}}\n"
-
-                  # 6. تعطيل Android Lint
+                      text = text.replace("dependencies {", 'dependencies {\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")')
                   if "checkReleaseBuilds" not in text:
-                      lint_block = "\n    lint {\n        checkReleaseBuilds = false\n        abortOnError = false\n    }\n"
-                      if re.search(r"\bandroid\s*\{", text):
-                          text = re.sub(r"(\bandroid\s*\{)", rf"\1{lint_block}", text, count=1)
-                      else:
-                          text += f"\nandroid {{{lint_block}}}\n"
-
+                      text = text.replace("android {", "android {\n    lint {\n        checkReleaseBuilds = false\n        abortOnError = false\n    }")
               else:
-                  # Groovy
                   text = re.sub(r"compileSdkVersion\s+[^\s\r\n]+", "compileSdkVersion 36", text)
-                  if not re.search(r"\bcompileSdkVersion\b", text):
-                      text = re.sub(r"(\bandroid\s*\{)", r"\1\n    compileSdkVersion 36", text, count=1)
-
-                  text = re.sub(r"targetSdkVersion\s+[^\s\r\n]+", "targetSdkVersion 36", text)
-                  if not re.search(r"\btargetSdkVersion\b", text):
-                      text = re.sub(r"(defaultConfig\s*\{)", r"\1\n        targetSdkVersion 36", text, count=1)
-
                   text = re.sub(r"minSdkVersion\s+[^\s\r\n]+", "minSdkVersion 26", text)
-                  if not re.search(r"\bminSdkVersion\b", text):
-                      text = re.sub(r"(defaultConfig\s*\{)", r"\1\n        minSdkVersion 26", text, count=1)
-
                   if "coreLibraryDesugaringEnabled" not in text:
-                      if re.search(r"compileOptions\s*\{", text):
-                          text = re.sub(r"(compileOptions\s*\{)", r"\1\n        coreLibraryDesugaringEnabled true", text, count=1)
-                      else:
-                          text = re.sub(r"(\bandroid\s*\{)", r"\1\n    compileOptions {\n        coreLibraryDesugaringEnabled true\n    }", text, count=1)
-
+                      text = text.replace("compileOptions {", "compileOptions {\n        coreLibraryDesugaringEnabled true")
                   if "desugar_jdk_libs" not in text:
-                      dep = "    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.5'"
-                      if re.search(r"dependencies\s*\{", text):
-                          text = re.sub(r"(dependencies\s*\{)", rf"\1\n{dep}", text, count=1)
-                      else:
-                          text += f"\ndependencies {{\n{dep}\n}}\n"
-
+                      text = text.replace("dependencies {", "dependencies {\n    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.5'")
                   if "checkReleaseBuilds" not in text:
-                      lint_block = "\n    lintOptions {\n        checkReleaseBuilds false\n        abortOnError false\n    }\n"
-                      if re.search(r"\bandroid\s*\{", text):
-                          text = re.sub(r"(\bandroid\s*\{)", rf"\1{lint_block}", text, count=1)
-                      else:
-                          text += f"\nandroid {{{lint_block}}}\n"
-
-              if text != orig:
-                  path.write_text(text, encoding="utf-8")
-                  print(f"PATCHED {path}")
+                      text = text.replace("android {", "android {\n    lintOptions {\n        checkReleaseBuilds false\n        abortOnError false\n    }")
+              path.write_text(text, encoding="utf-8")
+              print(f"PATCHED {path}")
 
           if kts.exists():
-              patch_gradle(kts, True)
+              patch(kts, True)
           elif groovy.exists():
-              patch_gradle(groovy, False)
-          else:
-              print("ERROR: No app gradle file found!")
-
-          # تنظيف root build.gradle من afterEvaluate القديم إن وجد
-          for root_name in ["android/build.gradle", "android/build.gradle.kts"]:
-              rp = Path(root_name)
-              if rp.exists():
-                  rt = rp.read_text(encoding="utf-8")
-                  cleaned = re.sub(r"subprojects\s*\{[^}]*afterEvaluate[^}]*\}", "", rt, flags=re.DOTALL)
-                  if cleaned != rt:
-                      rp.write_text(cleaned, encoding="utf-8")
-                      print(f"CLEANED {root_name}")
+              patch(groovy, False)
           EOF
 
       - name: Build APK
