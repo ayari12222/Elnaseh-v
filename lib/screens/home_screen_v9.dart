@@ -3452,7 +3452,7 @@ class _HomeScreenV9State extends State<HomeScreenV9>
                               .limit(100)
                               .snapshots(),
                           builder: (context, subSnap) {
-                            final items = >[];
+                            final items = [];
                             if (subSnap.hasData) {
                               for (final d in subSnap.data!.docs) {
                                 final rawMap = d.data();
@@ -4257,7 +4257,7 @@ class _HomeScreenV9State extends State<HomeScreenV9>
                   );
                 }
                 final docs = snapshot.data?.docs ?? const [];
-                final posts = >[];
+                final posts = [];
                 for (final doc in docs) {
                   final map = <String, dynamic>{};
                   final rawData = doc.data();
