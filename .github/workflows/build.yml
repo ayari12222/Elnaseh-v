@@ -48,7 +48,7 @@ jobs:
           rm -rf .dart_tool android/.gradle build
           flutter pub get
 
-      - name: Patch app Gradle safely
+      - name: Ensure desugar_jdk_libs and SDK settings
         run: |
           python3 - << 'EOF'
           import re
@@ -74,16 +74,15 @@ jobs:
                       text,
                       count=1,
                   )
+              dep_line = '    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")'
               if "desugar_jdk_libs" not in text:
+                  if re.search(r"(?m)^dependencies\s*\{", text):
+                      text = re.sub(r"(?m)^(dependencies\s*\{)", rf"\1\n{dep_line}", text, count=1)
+                  else:
+                      text += f"\ndependencies {{\n{dep_line}\n}}\n"
+              if "checkReleaseBuilds" not in text and re.search(r"(?m)^android\s*\{", text):
                   text = re.sub(
-                      r"(dependencies\s*\{)",
-                      r'\1\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")',
-                      text,
-                      count=1,
-                  )
-              if "checkReleaseBuilds" not in text:
-                  text = re.sub(
-                      r"(android\s*\{)",
+                      r"(?m)^(android\s*\{)",
                       r"\1\n    lint {\n        checkReleaseBuilds = false\n        abortOnError = false\n    }",
                       text,
                       count=1,
@@ -98,23 +97,22 @@ jobs:
                       text,
                       count=1,
                   )
+              dep_line = "    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'"
               if "desugar_jdk_libs" not in text:
+                  if re.search(r"(?m)^dependencies\s*\{", text):
+                      text = re.sub(r"(?m)^(dependencies\s*\{)", rf"\1\n{dep_line}", text, count=1)
+                  else:
+                      text += f"\ndependencies {{\n{dep_line}\n}}\n"
+              if "checkReleaseBuilds" not in text and re.search(r"(?m)^android\s*\{", text):
                   text = re.sub(
-                      r"(dependencies\s*\{)",
-                      r"\1\n    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'",
-                      text,
-                      count=1,
-                  )
-              if "checkReleaseBuilds" not in text:
-                  text = re.sub(
-                      r"(android\s*\{)",
+                      r"(?m)^(android\s*\{)",
                       r"\1\n    lintOptions {\n        checkReleaseBuilds false\n        abortOnError false\n    }",
                       text,
                       count=1,
                   )
 
           target.write_text(text, encoding="utf-8")
-          print(f"PATCHED {target}")
+          print("HAS_DESUGAR_NOW:", "desugar_jdk_libs" in target.read_text(encoding="utf-8"))
           EOF
 
       - name: Build APK
