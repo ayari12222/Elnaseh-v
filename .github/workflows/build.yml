@@ -25,6 +25,21 @@ jobs:
           channel: stable
           cache: false
 
+      - name: Fix home_screen_v9.dart syntax issues
+        run: |
+          python3 - << 'EOF'
+          from pathlib import Path
+          import re
+
+          p = Path("lib/screens/home_screen_v9.dart")
+          if p.exists():
+              text = p.read_text(encoding="utf-8")
+              text = re.sub(r"^Import\s+'dart:async';", "import 'dart:async';", text, count=1)
+              text = text.replace(">[", ">[")
+              p.write_text(text, encoding="utf-8")
+              print("FIXED lib/screens/home_screen_v9.dart")
+          EOF
+
       - name: Generate clean Android project if missing
         run: |
           if [ ! -f "pubspec.yaml" ]; then
@@ -80,15 +95,19 @@ jobs:
                       text += f"\ndependencies {{\n{dep_line}\n}}\n"
 
               path.write_text(text, encoding="utf-8")
-              print(f"=== {path} ===")
-              for line in text.splitlines():
-                  if any(k in line for k in ["minSdk", "Desugaring", "desugar_jdk_libs"]):
-                      print("  ", line)
+              print(f"PATCHED {path}")
 
           if kts.exists():
               patch_gradle(kts, True)
           elif groovy.exists():
               patch_gradle(groovy, False)
+
+          manifest = Path("android/app/src/main/AndroidManifest.xml")
+          if manifest.exists():
+              m = manifest.read_text(encoding="utf-8")
+              m = re.sub(r'android:minSdkVersion="\d+"', 'android:minSdkVersion="26"', m)
+              manifest.write_text(m, encoding="utf-8")
+              print("PATCHED AndroidManifest.xml")
           EOF
 
       - name: Build APK
