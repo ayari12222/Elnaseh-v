@@ -38,7 +38,7 @@ jobs:
           rm -rf .dart_tool android/.gradle build
           flutter pub get
 
-      - name: Patch Android Gradle (minSdk 26 + desugaring)
+      - name: Patch Android Gradle and Manifest (minSdk 26 + desugaring)
         run: |
           python3 - << 'EOF'
           import re
@@ -53,12 +53,16 @@ jobs:
               if is_kts:
                   text = re.sub(r"minSdk\s*=\s*\d+", "minSdk = 26", text)
                   text = re.sub(r"minSdkVersion\s+\d+", "minSdkVersion 26", text)
+                  if not re.search(r"\bminSdk\s*=", text):
+                      text = re.sub(r"(defaultConfig\s*\{)", r"\1\n        minSdk = 26", text, count=1)
                   flag_line = "        isCoreLibraryDesugaringEnabled = true"
                   dep_line = '    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")'
                   flag_check = "isCoreLibraryDesugaringEnabled"
               else:
                   text = re.sub(r"minSdkVersion\s+\d+", "minSdkVersion 26", text)
                   text = re.sub(r"minSdk\s*=\s*\d+", "minSdk = 26", text)
+                  if not re.search(r"\bminSdkVersion\b", text):
+                      text = re.sub(r"(defaultConfig\s*\{)", r"\1\n        minSdkVersion 26", text, count=1)
                   flag_line = "        coreLibraryDesugaringEnabled true"
                   dep_line = "    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'"
                   flag_check = "coreLibraryDesugaringEnabled"
@@ -82,7 +86,18 @@ jobs:
               patch_gradle(kts, True)
           elif groovy.exists():
               patch_gradle(groovy, False)
+
+          manifest = Path("android/app/src/main/AndroidManifest.xml")
+          if manifest.exists():
+              m = manifest.read_text(encoding="utf-8")
+              m = re.sub(r'android:minSdkVersion="\d+"', 'android:minSdkVersion="26"', m)
+              manifest.write_text(m, encoding="utf-8")
+              print("PATCHED AndroidManifest.xml")
           EOF
+
+          echo "=== Verification ==="
+          grep -R "minSdk" android/app/build.gradle* || true
+          grep -R "minSdkVersion" android/app/src/main/AndroidManifest.xml || true
 
       - name: Build APK
         run: flutter build apk --release
