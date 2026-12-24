@@ -1,0 +1,30 @@
+name: Import lib and assets from Elnaseh-v2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout new repo
+        uses: actions/checkout@v4
+
+      - name: Copy lib and assets from Elnaseh-v2
+        run: |
+          git clone --depth 1 https://github.com/ayari12222/Elnaseh-v2.git old_repo
+          rm -rf lib assets
+          cp -r old_repo/lib .
+          if [ -d "old_repo/assets" ]; then cp -r old_repo/assets .; fi
+          rm -rf old_repo
+
+      - name: Commit and push imported files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add .
+          git diff --cached --quiet || git commit -m "Import lib and assets from Elnaseh-v2"
+          git push
