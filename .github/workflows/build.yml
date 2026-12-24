@@ -32,7 +32,7 @@ jobs:
 
       - name: Fix home_screen_v9.dart syntax issues
         run: |
-          python3 - << 'EOF'
+          python3 - << 'PYEOF'
           from pathlib import Path
           import re
           p = Path("lib/screens/home_screen_v9.dart")
@@ -41,8 +41,8 @@ jobs:
               text = re.sub(r"^Import\s+'dart:async';", "import 'dart:async';", text, count=1)
               text = re.sub(r"=\s*>\s*\[\]", "= []", text)
               p.write_text(text, encoding="utf-8")
-              print("FIXED lib/screens/home_screen_v9.dart")
-          EOF
+              print("FIXED home_screen_v9.dart")
+          PYEOF
 
       - name: Disable Dart strict linting
         run: |
@@ -66,60 +66,53 @@ jobs:
           rm -rf .dart_tool android/.gradle build
           flutter pub get
 
-      - name: Overwrite android/app/build.gradle.kts completely
+      - name: Overwrite app build.gradle.kts cleanly
         run: |
-          python3 - << 'EOF'
-          from pathlib import Path
+          cat << 'EOF' > android/app/build.gradle.kts
+          plugins {
+              id("com.android.application")
+              id("kotlin-android")
+              id("dev.flutter.flutter-gradle-plugin")
+          }
 
-          # الحصول على اسم الحزمة تلقائياً من pubspec.yaml لتجنب الخطأ
-          # لكننا سنستخدم القيمة الافتراضية com.elnaseh.elnaseh_app
-          content = '''plugins {
-    id("com.android.application")
-    id("kotlin-android")
-    id("dev.flutter.flutter-gradle-plugin")
-}
+          android {
+              namespace = "com.elnaseh.elnaseh_app"
+              compileSdk = 36
 
-android {
-    namespace = "com.elnaseh.elnaseh_app"
-    compileSdk = 36
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+                  isCoreLibraryDesugaringEnabled = true
+              }
 
-    compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_17
-        targetCompatibility = JavaVersion.VERSION_17
-        isCoreLibraryDesugaringEnabled = true
-    }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
 
-    kotlinOptions {
-        jvmTarget = "17"
-    }
+              defaultConfig {
+                  applicationId = "com.elnaseh.elnaseh_app"
+                  minSdk = 26
+                  targetSdk = 36
+                  versionCode = 1
+                  versionName = "1.0"
+              }
 
-    defaultConfig {
-        applicationId = "com.elnaseh.elnaseh_app"
-        minSdk = 26
-        targetSdk = 36
-        versionCode = 1
-        versionName = "1.0"
-    }
+              buildTypes {
+                  release {
+                      signingConfig = signingConfigs.getByName("debug")
+                  }
+              }
+          }
 
-    buildTypes {
-        release {
-            signingConfig = signingConfigs.getByName("debug")
-        }
-    }
-}
+          flutter {
+              source = "../.."
+          }
 
-flutter {
-    source = "../.."
-}
-
-dependencies {
-    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
-}
-'''
-          p = Path("android/app/build.gradle.kts")
-          p.write_text(content, encoding="utf-8")
-          print("OVERWRITTEN android/app/build.gradle.kts COMPLETELY")
+          dependencies {
+              coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
+          }
           EOF
+          echo "OVERWRITTEN android/app/build.gradle.kts"
 
       - name: Build APK
         run: flutter build apk --release --no-tree-shake-icons
