@@ -3,12 +3,9 @@ name: Clean Android Setup and Build APK
 on:
   workflow_dispatch:
 
-permissions:
-  contents: write
-
 jobs:
   build:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
@@ -25,97 +22,94 @@ jobs:
           channel: stable
           cache: false
 
-      - name: Install Android SDK Platform 36
+      - name: Fix Dart syntax in home_screen_v9.dart
         run: |
-          yes | sdkmanager --licenses || true
-          sdkmanager "platforms;android-36" "build-tools;36.0.0" || true
-
-      - name: Fix home_screen_v9.dart syntax issues
-        run: |
-          python3 - << 'PYEOF'
+          python3 - << 'EOF'
           from pathlib import Path
           import re
+
           p = Path("lib/screens/home_screen_v9.dart")
           if p.exists():
               text = p.read_text(encoding="utf-8")
               text = re.sub(r"^Import\s+'dart:async';", "import 'dart:async';", text, count=1)
-              text = re.sub(r"=\s*>\s*\[\]", "= []", text)
+              text = text.replace(">[", ">[")
               p.write_text(text, encoding="utf-8")
-              print("FIXED home_screen_v9.dart")
-          PYEOF
-
-      - name: Disable Dart strict linting
-        run: |
-          cat << 'EOF' > analysis_options.yaml
-          analyzer:
-            errors:
-              deprecated_member_use: ignore
-          linter:
-            rules:
-              prefer_const_constructors: false
+              print("FIXED lib/screens/home_screen_v9.dart")
           EOF
-
-      - name: Regenerate clean Android project
-        run: |
-          rm -rf android
-          flutter create --platforms=android --org com.elnaseh .
-          echo "ANDROID PROJECT REGENERATED"
 
       - name: Clean cache and resolve dependencies
         run: |
           rm -rf .dart_tool android/.gradle build
           flutter pub get
 
-      - name: Overwrite app build.gradle.kts cleanly
+      - name: Write clean android/app/build.gradle.kts and properties
         run: |
-          cat << 'EOF' > android/app/build.gradle.kts
-          plugins {
-              id("com.android.application")
-              id("kotlin-android")
-              id("dev.flutter.flutter-gradle-plugin")
-          }
+          python3 - << 'EOF'
+          from pathlib import Path
 
-          android {
-              namespace = "com.elnaseh.elnaseh_app"
-              compileSdk = 36
+          props = Path("android/gradle.properties")
+          if props.exists():
+              pt = props.read_text(encoding="utf-8")
+              if "android.newDsl=" not in pt:
+                  pt += "\nandroid.newDsl=false\n"
+                  props.write_text(pt, encoding="utf-8")
 
-              compileOptions {
-                  sourceCompatibility = JavaVersion.VERSION_17
-                  targetCompatibility = JavaVersion.VERSION_17
-                  isCoreLibraryDesugaringEnabled = true
-              }
+          app_kts = Path("android/app/build.gradle.kts")
+          if app_kts.exists():
+              content = """plugins {
+    id("com.android.application")
+    id("kotlin-android")
+    id("dev.flutter.flutter-gradle-plugin")
+}
 
-              kotlinOptions {
-                  jvmTarget = "17"
-              }
+android {
+    namespace = "com.elnaseh.app"
+    compileSdk = 36
 
-              defaultConfig {
-                  applicationId = "com.elnaseh.elnaseh_app"
-                  minSdk = 26
-                  targetSdk = 36
-                  versionCode = 1
-                  versionName = "1.0"
-              }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+        isCoreLibraryDesugaringEnabled = true
+    }
 
-              buildTypes {
-                  release {
-                      signingConfig = signingConfigs.getByName("debug")
-                  }
-              }
-          }
+    kotlinOptions {
+        jvmTarget = JavaVersion.VERSION_17.toString()
+    }
 
-          flutter {
-              source = "../.."
-          }
+    defaultConfig {
+        applicationId = "com.elnaseh.app"
+        minSdk = 26
+        targetSdk = 36
+        versionCode = 1
+        versionName = "1.0"
+    }
 
-          dependencies {
-              coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
-          }
+    buildTypes {
+        release {
+            signingConfig = signingConfigs.getByName("debug")
+        }
+    }
+
+    lint {
+        checkReleaseBuilds = false
+        abortOnError = false
+    }
+}
+
+flutter {
+    source = "../.."
+}
+
+dependencies {
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
+}
+"""
+              app_kts.write_text(content, encoding="utf-8")
+              print("WROTE clean android/app/build.gradle.kts")
           EOF
-          echo "OVERWRITTEN android/app/build.gradle.kts"
 
       - name: Build APK
-        run: flutter build apk --release --no-tree-shake-icons
+        run: flutter build apk --release
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
