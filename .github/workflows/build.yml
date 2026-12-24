@@ -33,13 +33,16 @@ jobs:
             flutter create --platforms=android .
           fi
 
-      - name: Clean and install dependencies
+      - name: Inspect key dependencies
         run: |
-          rm -rf .dart_tool android/.gradle build
+          grep -E "workmanager|flutter_local_notifications|firebase_" pubspec.yaml || true
           flutter pub get
+          grep -A 3 '"name": "workmanager"' .dart_tool/package_config.json || true
 
       - name: Refresh Android plugin registration
-        run: flutter create --platforms=android .
+        run: |
+          rm -rf android/app/src/main/java/io/flutter/plugins/GeneratedPluginRegistrant.java
+          flutter create --platforms=android .
 
       - name: Enable core library desugaring
         run: |
