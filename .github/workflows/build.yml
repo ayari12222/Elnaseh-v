@@ -3,9 +3,12 @@ name: Clean Android Setup and Build APK
 on:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
@@ -22,19 +25,34 @@ jobs:
           channel: stable
           cache: false
 
-      - name: Fix Dart syntax in home_screen_v9.dart
+      - name: Install Android SDK Platform 36
         run: |
-          python3 - << 'EOF'
+          yes | sdkmanager --licenses || true
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" || true
+
+      - name: Fix home_screen_v9.dart syntax issues
+        run: |
+          python3 - << 'PYEOF'
           from pathlib import Path
           import re
-
           p = Path("lib/screens/home_screen_v9.dart")
           if p.exists():
               text = p.read_text(encoding="utf-8")
               text = re.sub(r"^Import\s+'dart:async';", "import 'dart:async';", text, count=1)
-              text = text.replace(">[", ">[")
+              text = re.sub(r"=\s*>\s*\[\]", "= []", text)
               p.write_text(text, encoding="utf-8")
-              print("FIXED lib/screens/home_screen_v9.dart")
+              print("FIXED home_screen_v9.dart")
+          PYEOF
+
+      - name: Disable Dart strict linting
+        run: |
+          cat << 'EOF' > analysis_options.yaml
+          analyzer:
+            errors:
+              deprecated_member_use: ignore
+          linter:
+            rules:
+              prefer_const_constructors: false
           EOF
 
       - name: Clean cache and resolve dependencies
@@ -42,74 +60,60 @@ jobs:
           rm -rf .dart_tool android/.gradle build
           flutter pub get
 
-      - name: Write clean android/app/build.gradle.kts and properties
+      - name: Patch app build.gradle.kts safely (no overwrite)
         run: |
-          python3 - << 'EOF'
+          python3 - << 'PYEOF'
+          import re
           from pathlib import Path
 
-          props = Path("android/gradle.properties")
-          if props.exists():
-              pt = props.read_text(encoding="utf-8")
-              if "android.newDsl=" not in pt:
-                  pt += "\nandroid.newDsl=false\n"
-                  props.write_text(pt, encoding="utf-8")
+          kts = Path("android/app/build.gradle.kts")
+          if not kts.exists():
+              print("ERROR: android/app/build.gradle.kts not found!")
+              exit(1)
 
-          app_kts = Path("android/app/build.gradle.kts")
-          if app_kts.exists():
-              content = """plugins {
-    id("com.android.application")
-    id("kotlin-android")
-    id("dev.flutter.flutter-gradle-plugin")
-}
+          text = kts.read_text(encoding="utf-8")
 
-android {
-    namespace = "com.elnaseh.app"
-    compileSdk = 36
+          # 1. compileSdk = 36
+          text = re.sub(r"compileSdk\s*=\s*[^\s\r\n]+", "compileSdk = 36", text)
+          if "compileSdk" not in text:
+              text = re.sub(r"(\bandroid\s*\{)", r"\1\n    compileSdk = 36", text, count=1)
 
-    compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_17
-        targetCompatibility = JavaVersion.VERSION_17
-        isCoreLibraryDesugaringEnabled = true
-    }
+          # 2. minSdk = 26
+          text = re.sub(r"minSdk\s*=\s*[^\s\r\n]+", "minSdk = 26", text)
+          if "minSdk" not in text:
+              text = re.sub(r"(defaultConfig\s*\{)", r"\1\n        minSdk = 26", text, count=1)
 
-    kotlinOptions {
-        jvmTarget = JavaVersion.VERSION_17.toString()
-    }
+          # 3. targetSdk = 36
+          text = re.sub(r"targetSdk\s*=\s*[^\s\r\n]+", "targetSdk = 36", text)
+          if "targetSdk" not in text:
+              text = re.sub(r"(defaultConfig\s*\{)", r"\1\n        targetSdk = 36", text, count=1)
 
-    defaultConfig {
-        applicationId = "com.elnaseh.app"
-        minSdk = 26
-        targetSdk = 36
-        versionCode = 1
-        versionName = "1.0"
-    }
+          # 4. desugaring enabled
+          if "isCoreLibraryDesugaringEnabled" not in text:
+              if re.search(r"compileOptions\s*\{", text):
+                  text = re.sub(r"(compileOptions\s*\{)", r"\1\n        isCoreLibraryDesugaringEnabled = true", text, count=1)
+              else:
+                  text = re.sub(r"(\bandroid\s*\{)", r"\1\n    compileOptions {\n        isCoreLibraryDesugaringEnabled = true\n    }", text, count=1)
 
-    buildTypes {
-        release {
-            signingConfig = signingConfigs.getByName("debug")
-        }
-    }
+          # 5. desugaring dependency (THE CRITICAL FIX)
+          if "desugar_jdk_libs" not in text:
+              dep = '    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")'
+              if re.search(r"dependencies\s*\{", text):
+                  text = re.sub(r"(dependencies\s*\{)", rf"\1\n{dep}", text, count=1)
+              else:
+                  text += f"\ndependencies {{\n{dep}\n}}\n"
 
-    lint {
-        checkReleaseBuilds = false
-        abortOnError = false
-    }
-}
+          # 6. disable lint
+          if "checkReleaseBuilds" not in text:
+              lint = "\n    lint {\n        checkReleaseBuilds = false\n        abortOnError = false\n    }\n"
+              text = re.sub(r"(\bandroid\s*\{)", rf"\1{lint}", text, count=1)
 
-flutter {
-    source = "../.."
-}
-
-dependencies {
-    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
-}
-"""
-              app_kts.write_text(content, encoding="utf-8")
-              print("WROTE clean android/app/build.gradle.kts")
-          EOF
+          kts.write_text(text, encoding="utf-8")
+          print("PATCHED android/app/build.gradle.kts SAFELY")
+          PYEOF
 
       - name: Build APK
-        run: flutter build apk --release
+        run: flutter build apk --release --no-tree-shake-icons
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
