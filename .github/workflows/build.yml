@@ -39,13 +39,8 @@ jobs:
           p = Path("lib/screens/home_screen_v9.dart")
           if p.exists():
               text = p.read_text(encoding="utf-8")
-              
-              # 1. إصلاح خطأ استيراد dart:async إن وجد
               text = re.sub(r"^Import\s+'dart:async';", "import 'dart:async';", text, count=1)
-              
-              # 2. إصلاح جميع حالات = >[] لتصبح = []
               text = re.sub(r"=\s*>\s*\[\]", "= []", text)
-              
               p.write_text(text, encoding="utf-8")
               print("FIXED lib/screens/home_screen_v9.dart")
           EOF
@@ -88,19 +83,16 @@ jobs:
               text = path.read_text(encoding="utf-8")
 
               if is_kts:
-                  # إجبار compileSdk على 36
                   text = re.sub(r"compileSdk\s*=\s*[^\s\r\n]+", "compileSdk = 36", text)
                   text = re.sub(r"compileSdkVersion\s+[^\s\r\n]+", "compileSdkVersion 36", text)
                   if not re.search(r"\bcompileSdk\s*=", text):
                       text = re.sub(r"(\bandroid\s*\{)", r"\1\n    compileSdk = 36", text, count=1)
                   
-                  # إجبار targetSdk على 36
                   text = re.sub(r"targetSdk\s*=\s*[^\s\r\n]+", "targetSdk = 36", text)
                   text = re.sub(r"targetSdkVersion\s+[^\s\r\n]+", "targetSdkVersion 36", text)
                   if not re.search(r"\btargetSdk\s*=", text):
                       text = re.sub(r"(defaultConfig\s*\{)", r"\1\n        targetSdk = 36", text, count=1)
 
-                  # إجبار minSdk على 26
                   text = re.sub(r"minSdk\s*=\s*[^\s\r\n]+", "minSdk = 26", text)
                   text = re.sub(r"minSdkVersion\s+[^\s\r\n]+", "minSdkVersion 26", text)
                   if not re.search(r"\bminSdk\s*=", text):
@@ -116,19 +108,16 @@ jobs:
               }
               """
               else:
-                  # إجبار compileSdk على 36
                   text = re.sub(r"compileSdkVersion\s+[^\s\r\n]+", "compileSdkVersion 36", text)
                   text = re.sub(r"compileSdk\s*=\s*[^\s\r\n]+", "compileSdk = 36", text)
                   if not re.search(r"\bcompileSdkVersion\b", text):
                       text = re.sub(r"(\bandroid\s*\{)", r"\1\n    compileSdkVersion 36", text, count=1)
                   
-                  # إجبار targetSdk على 36
                   text = re.sub(r"targetSdkVersion\s+[^\s\r\n]+", "targetSdkVersion 36", text)
                   text = re.sub(r"targetSdk\s*=\s*[^\s\r\n]+", "targetSdk = 36", text)
                   if not re.search(r"\btargetSdkVersion\b", text):
                       text = re.sub(r"(defaultConfig\s*\{)", r"\1\n        targetSdkVersion 36", text, count=1)
 
-                  # إجبار minSdk على 26
                   text = re.sub(r"minSdkVersion\s+[^\s\r\n]+", "minSdkVersion 26", text)
                   text = re.sub(r"minSdk\s*=\s*[^\s\r\n]+", "minSdk = 26", text)
                   if not re.search(r"\bminSdkVersion\b", text):
@@ -169,44 +158,6 @@ jobs:
               patch_gradle(kts, True)
           elif groovy.exists():
               patch_gradle(groovy, False)
-
-          # إجبار جميع الإضافات الفرعية (subprojects) على compileSdk 36
-          root_gradle = Path("android/build.gradle")
-          root_gradle_kts = Path("android/build.gradle.kts")
-          
-          subprojects_block_groovy = """
-          subprojects {
-              afterEvaluate { project ->
-                  if (project.hasProperty('android')) {
-                      project.android {
-                          compileSdkVersion 36
-                      }
-                  }
-              }
-          }
-          """
-          subprojects_block_kts = """
-          subprojects {
-              afterEvaluate {
-                  if (project.extensions.findByName("android") != null) {
-                      project.extensions.configure<com.android.build.gradle.BaseExtension>("android") {
-                          compileSdkVersion(36)
-                      }
-                  }
-              }
-          }
-          """
-
-          if root_gradle.exists():
-              rg_text = root_gradle.read_text(encoding="utf-8")
-              if "compileSdkVersion 36" not in rg_text and "compileSdkVersion(36)" not in rg_text:
-                  root_gradle.write_text(rg_text + "\n" + subprojects_block_groovy, encoding="utf-8")
-                  print("PATCHED android/build.gradle with subprojects compileSdk 36")
-          elif root_gradle_kts.exists():
-              rg_text = root_gradle_kts.read_text(encoding="utf-8")
-              if "compileSdkVersion(36)" not in rg_text:
-                  root_gradle_kts.write_text(rg_text + "\n" + subprojects_block_kts, encoding="utf-8")
-                  print("PATCHED android/build.gradle.kts with subprojects compileSdk 36")
 
           manifest = Path("android/app/src/main/AndroidManifest.xml")
           if manifest.exists():
