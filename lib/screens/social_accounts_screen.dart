@@ -1,0 +1,2760 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:flutter/material.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:uuid/uuid.dart';
+
+// ✅ المسارات الصحيحة بناءً على هيكل المشروع الفعلي
+import '../services/freind_sync.dart'; // ✅ الاسم الصحيح للملف
+import '../mesh/mesh_service.dart';
+import '../models/friend.dart';
+
+class SocialAccountsScreen extends StatefulWidget {
+  final String? initialAccountId;
+  final String? initialAccountName;
+
+  const SocialAccountsScreen({
+    super.key,
+    this.initialAccountId,
+    this.initialAccountName,
+  });
+
+  @override
+  State<SocialAccountsScreen> createState() => _SocialAccountsScreenState();
+}
+
+class _SocialAccountsScreenState extends State<SocialAccountsScreen>
+    with SingleTickerProviderStateMixin {
+  static const Color _bgDark = Color(0xFF121212);
+  static const Color _surfaceDark = Color(0xFF181818);
+  static const Color _cardDark = Color(0xFF1E1E1E);
+  static const Color _accentBlue = Color(0xFF1E88E5);
+  static const Color _accentCyan = Color(0xFF00E5FF);
+  static const Color _accentRed = Color(0xFFFE2C55);
+  static const Color _accentGreen = Color(0xFF2ECC71);
+  static const Color _accentAmber = Color(0xFFFFB300);
+  static const int _maxDdmFriends = 10;
+  static const Duration _requestMaxAge = Duration(days: 30);
+
+  static final RegExp _diacriticsRegex = RegExp(
+    r'[\u064B-\u065F\u0670\u06D6-\u06ED]',
+  );
+
+  // ✅ نظام منع التضارب
+  final Map<String, Future<void>> _locks = {};
+  static const _uuid = Uuid();
+
+  Future<T> _runLocked<T>(String key, Future<T> Function() action) async {
+    final existing = _locks[key];
+    if (existing != null) {
+      try {
+        await existing;
+      } catch (_) {}
+    }
+    final completer = Completer<void>();
+    _locks[key] = completer.future;
+    try {
+      return await action();
+    } finally {
+      completer.complete();
+      _locks.remove(key);
+    }
+  }
+
+  late final TabController _tabController;
+  final TextEditingController _searchCtrl = TextEditingController();
+  final TextEditingController _quickAddCtrl = TextEditingController();
+
+  String _accountId = '';
+  String _accountName = '';
+  String _searchQuery = '';
+  String? _lookupBanner;
+  bool _lookupBannerError = false;
+  bool _loading = true;
+  bool _lookupBusy = false;
+  DateTime? _lastRequestActionAt;
+  Timer? _bannerTimer;
+
+  final List<Map<String, dynamic>> _friends = [];
+  final List<Map<String, dynamic>> _friendRequests = [];
+  final List<Map<String, dynamic>> _blocked = [];
+  final Map<String, List<Map<String, dynamic>>> _messagesByPeer = {};
+  String _visibilityMode = 'all';
+
+  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _requestsSub;
+  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _incomingReqSub;
+  StreamSubscription<MeshMessage>? _meshChatSub;
+
+  void Function(String threadKey, Map<String, dynamic> message)?
+      _onIncomingMeshForOpenChat;
+
+  @override
+  void initState() {
+    super.initState();
+    _tabController = TabController(length: 4, vsync: this);
+    final initId = widget.initialAccountId;
+    final initName = widget.initialAccountName;
+    if (initId != null && initId.trim().isNotEmpty) {
+      _accountId = initId.trim().toUpperCase();
+    }
+    if (initName != null && initName.trim().isNotEmpty) {
+      _accountName = initName.trim();
+    }
+    _startMeshChatListener();
+    unawaited(_loadData());
+  }
+
+  @override
+  void dispose() {
+    _bannerTimer?.cancel();
+    unawaited(_requestsSub?.cancel());
+    unawaited(_incomingReqSub?.cancel());
+    unawaited(_meshChatSub?.cancel());
+    _tabController.dispose();
+    _searchCtrl.dispose();
+    _quickAddCtrl.dispose();
+    super.dispose();
+  }
+
+  String _messageFingerprint(Map<String, dynamic> m) {
+    final id = (m['id'] ?? '').toString().trim();
+    if (id.isNotEmpty) return 'id:$id';
+    final fromId = (m['fromId'] ?? '').toString().trim().toUpperCase();
+    final text = (m['text'] ?? '').toString().trim();
+    final ts = (m['timestampMs'] ?? m['timestamp'] ?? '').toString();
+    return 'fb:$fromId|$text|$ts';
+  }
+
+  List<Map<String, dynamic>> _mergeMessages(
+    List<Map<String, dynamic>> primary,
+    List<Map<String, dynamic>> secondary,
+  ) {
+    final Map<String, Map<String, dynamic>> unique = {};
+    for (final m in primary) {
+      unique[_messageFingerprint(m)] = Map<String, dynamic>.from(m);
+    }
+    for (final m in secondary) {
+      final k = _messageFingerprint(m);
+      if (!unique.containsKey(k)) {
+        unique[k] = Map<String, dynamic>.from(m);
+      } else {
+        final ex = (unique[k]!['via'] ?? '').toString();
+        final inc = (m['via'] ?? '').toString();
+        if (ex.isEmpty && inc.isNotEmpty) {
+          unique[k]!['via'] = inc;
+        }
+      }
+    }
+    final list = unique.values.toList();
+    list.sort((a, b) {
+      final ta = (a['timestampMs'] ?? 0) as int;
+      final tb = (b['timestampMs'] ?? 0) as int;
+      return ta.compareTo(tb);
+    });
+    return list;
+  }
+
+  void _startMeshChatListener() {
+    unawaited(_meshChatSub?.cancel());
+    _meshChatSub = FriendSyncService.instance.meshMessages.listen((msg) {
+      if (!mounted) return;
+      if (msg.type != 'chat') return;
+
+      final fromId = msg.fromId.trim().toUpperCase();
+      final fromName = msg.fromName.trim();
+      final text = msg.text.trim();
+      if (text.isEmpty) return;
+      if (_isBlockedLocally(fromName, fromId)) return;
+
+      final tKey = _peerThreadKey(name: fromName, id: fromId);
+      final existing = _messagesByPeer[tKey] ?? [];
+
+      final incomingId = (msg.messageId ?? '').trim();
+      if (incomingId.isNotEmpty &&
+          existing.any((m) => (m['id'] ?? '').toString() == incomingId)) {
+        return;
+      }
+
+      final timeLabel = msg.timestamp.isNotEmpty
+          ? msg.timestamp
+          : TimeOfDay.now().format(context);
+
+      final entry = <String, dynamic>{
+        'id': incomingId.isNotEmpty ? incomingId : _uuid.v4(),
+        'text': text,
+        'fromId': fromId,
+        'fromName': fromName.isNotEmpty ? fromName : fromId,
+        'time': timeLabel,
+        'timestampMs': DateTime.now().millisecondsSinceEpoch,
+        'via': 'mesh',
+      };
+
+      existing.add(entry);
+      _messagesByPeer[tKey] = existing;
+      unawaited(_persistAndSync(syncCloud: false));
+
+      final cb = _onIncomingMeshForOpenChat;
+      if (cb != null) {
+        cb(tKey, entry);
+      } else if (mounted) {
+        setState(() {});
+      }
+    }, onError: (Object e) {
+      debugPrint('_startMeshChatListener error: $e');
+    });
+  }
+
+  Future<File> _friendsJsonFile() async {
+    final dir = await getApplicationDocumentsDirectory();
+    if (!await dir.exists()) {
+      await dir.create(recursive: true);
+    }
+    return File('${dir.path}/elnaseh_friends.json');
+  }
+
+  String _normKey(String raw) {
+    return raw
+        .trim()
+        .toLowerCase()
+        .replaceAll(_diacriticsRegex, '')
+        .replaceAll('أ', 'ا')
+        .replaceAll('إ', 'ا')
+        .replaceAll('آ', 'ا')
+        .replaceAll('ى', 'ي')
+        .replaceAll('ة', 'ه')
+        .replaceAll('ؤ', 'و')
+        .replaceAll('ئ', 'ي')
+        .replaceAll(RegExp(r'\s+'), ' ');
+  }
+
+  String _peerThreadKey({required String name, required String id}) {
+    final cleanId = id.trim().toUpperCase();
+    if (cleanId.isNotEmpty) return cleanId;
+    return _normKey(name);
+  }
+
+  int _findFriendIndex(Map<String, dynamic> target) {
+    final targetId = (target['id'] ?? '').toString().trim().toUpperCase();
+    final targetName = _normKey((target['name'] ?? '').toString());
+
+    for (int i = 0; i < _friends.length; i++) {
+      final current = _friends[i];
+      final curId = (current['id'] ?? '').toString().trim().toUpperCase();
+      if (targetId.isNotEmpty && curId.isNotEmpty) {
+        if (targetId == curId) return i;
+        continue;
+      }
+      final curName = _normKey((current['name'] ?? '').toString());
+      if (targetName.isNotEmpty &&
+          curName.isNotEmpty &&
+          targetName == curName) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  int _rankMatch({
+    required String query,
+    required String name,
+    required String id,
+  }) {
+    final q = _normKey(query);
+    if (q.isEmpty) return 0;
+    final n = _normKey(name);
+    final i = _normKey(id);
+    if (n == q || i == q) return 400;
+    if (n.startsWith(q) || i.startsWith(q)) return 300;
+    if (n.contains(' $q') || n.contains(q) || i.contains(q)) return 200;
+    return -1;
+  }
+
+  void _setLookupNotice(
+    String msg, {
+    bool isError = false,
+    Duration duration = const Duration(seconds: 6),
+  }) {
+    _bannerTimer?.cancel();
+    if (!mounted) return;
+    setState(() {
+      _lookupBanner = msg;
+      _lookupBannerError = isError;
+    });
+    _bannerTimer = Timer(duration, () {
+      if (mounted) setState(() => _lookupBanner = null);
+    });
+  }
+
+  bool _isBlockedLocally(String name, String id) {
+    final nKey = _normKey(name);
+    final iKey = _normKey(id);
+    if (nKey.isEmpty && iKey.isEmpty) return false;
+    for (final b in _blocked) {
+      final bName = _normKey(b['name'] ?? '');
+      final bId = _normKey(b['id'] ?? '');
+      if (nKey.isNotEmpty && (bName == nKey || bId == nKey)) return true;
+      if (iKey.isNotEmpty && (bName == iKey || bId == iKey)) return true;
+    }
+    return false;
+  }
+
+  bool _isFriendRadarOpenForMe(Map<String, dynamic> friend) {
+    if (_visibilityMode == 'none') return false;
+    final name = (friend['name'] ?? '').toString();
+    final id = (friend['id'] ?? '').toString();
+    if (_isBlockedLocally(name, id)) return false;
+    if (friend['friendBlockedMe'] == true) return false;
+    final friendAllowsMe = friend['friendAllowedMe'] != false;
+    if (!friendAllowsMe) return false;
+    if (_visibilityMode == 'all') return true;
+    return friend['radarOpen'] == true;
+  }
+
+  int _countActiveSos() {
+    int count = 0;
+    for (final f in _friends) {
+      final name = (f['name'] ?? '').toString();
+      final id = (f['id'] ?? '').toString();
+      if (_isBlockedLocally(name, id) || f['friendBlockedMe'] == true) {
+        continue;
+      }
+      if (f['sosEnabled'] == true && id.trim().isNotEmpty) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  int _countActiveDdm({String? excludeId, bool clamp = true}) {
+    int count = 0;
+    for (final f in _friends) {
+      final name = (f['name'] ?? '').toString();
+      final id = (f['id'] ?? '').toString().trim().toUpperCase();
+      if (excludeId != null && id == excludeId) continue;
+      if (_isBlockedLocally(name, id) || f['friendBlockedMe'] == true) {
+        continue;
+      }
+      if (f['deadManSwitchEnabled'] == true && id.isNotEmpty) {
+        count++;
+      }
+    }
+    if (clamp && count > _maxDdmFriends) return _maxDdmFriends;
+    return count;
+  }
+
+  bool _isExpiredRequest(Map<String, dynamic> req) {
+    final rawTs = req['createdAtMs'];
+    if (rawTs is int) {
+      final created = DateTime.fromMillisecondsSinceEpoch(rawTs);
+      return DateTime.now().difference(created) > _requestMaxAge;
+    }
+    return false;
+  }
+
+  Future<void> _refreshPeerRadarStatuses() async {
+    try {
+      final db = FirebaseFirestore.instance;
+      for (final friend in _friends) {
+        final name = (friend['name'] ?? '').toString().trim();
+        final id = (friend['id'] ?? '').toString().trim().toUpperCase();
+        final docKey = _normKey(name.isNotEmpty ? name : id);
+        if (docKey.isEmpty) continue;
+
+        final snap = await db
+            .collection('elnaseh_usernames')
+            .doc(docKey)
+            .get()
+            .timeout(const Duration(seconds: 4));
+
+        if (snap.exists && snap.data() != null) {
+          final data = snap.data()!;
+          final peerMode =
+              (data['radarVisibilityMode'] ?? 'all').toString().trim();
+          final rawAllowedIds = data['allowedRadarFriendIds'];
+          final allowedIds =
+              (rawAllowedIds is Iterable ? rawAllowedIds : const [])
+                  .map((e) => e.toString().trim().toUpperCase())
+                  .toSet();
+          final rawAllowedNames = data['allowedRadarFriendNames'];
+          final allowedNames =
+              (rawAllowedNames is Iterable ? rawAllowedNames : const [])
+                  .map((e) => _normKey(e.toString()))
+                  .toSet();
+          final rawBlockedNames = data['blockedUsers'];
+          final blockedNames =
+              (rawBlockedNames is Iterable ? rawBlockedNames : const [])
+                  .map((e) => _normKey(e.toString()))
+                  .toSet();
+
+          final myNormName = _normKey(_accountName);
+          final myUpperId = _accountId.trim().toUpperCase();
+
+          final bool isBlockedByPeer =
+              (myNormName.isNotEmpty && blockedNames.contains(myNormName)) ||
+                  (myUpperId.isNotEmpty &&
+                      blockedNames.contains(_normKey(myUpperId)));
+
+          bool peerAllowsMe;
+          if (isBlockedByPeer || peerMode == 'none') {
+            peerAllowsMe = false;
+          } else if (peerMode == 'selected') {
+            peerAllowsMe =
+                (myUpperId.isNotEmpty && allowedIds.contains(myUpperId)) ||
+                    (myNormName.isNotEmpty && allowedNames.contains(myNormName));
+          } else {
+            peerAllowsMe = true;
+          }
+
+          friend['friendBlockedMe'] = isBlockedByPeer;
+          friend['friendAllowedMe'] = peerAllowsMe;
+          if (isBlockedByPeer) {
+            friend['radarOpen'] = false;
+            friend['sosEnabled'] = false;
+            friend['deadManSwitchEnabled'] = false;
+          }
+        }
+      }
+    } catch (e) {
+      debugPrint('_refreshPeerRadarStatuses error: $e');
+    }
+  }
+
+  Future<void> _loadData() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final prefName = (prefs.getString('elnaseh_user_name_v1') ??
+              prefs.getString('userName') ??
+              '')
+          .trim();
+      if (prefName.isNotEmpty) _accountName = prefName;
+
+      final prefId = (prefs.getString('elnaseh_user_id_v1') ??
+              prefs.getString('userId') ??
+              '')
+          .trim()
+          .toUpperCase();
+      if (prefId.isNotEmpty) _accountId = prefId;
+
+      _visibilityMode =
+          (prefs.getString('radarVisibilityMode') ?? 'all').trim();
+
+      _blocked.clear();
+      final rawBlocked = prefs.getString('elnaseh_blocked_users_v2');
+      if (rawBlocked != null && rawBlocked.trim().isNotEmpty) {
+        try {
+          final decoded = jsonDecode(rawBlocked);
+          if (decoded is Iterable) {
+            for (final m in decoded) {
+              if (m is Map) {
+                final name = (m['name'] ?? '').toString().trim();
+                final id = (m['id'] ?? '').toString().trim();
+                if (name.isEmpty && id.isEmpty) continue;
+                _blocked.add({'name': name, 'id': id});
+              }
+            }
+          }
+        } catch (e) {
+          debugPrint('_loadData blocked decode error: $e');
+        }
+      } else {
+        final legacy = prefs.getStringList('elnaseh_blocked_users_v1') ?? [];
+        for (final b in legacy) {
+          final label = b.toString().trim();
+          if (label.isEmpty) continue;
+          _blocked.add({'name': label, 'id': ''});
+        }
+      }
+
+      final openRadar =
+          (prefs.getStringList('elnaseh_radar_open_friends_v1') ?? [])
+              .map((e) => _normKey(e.toString()))
+              .toSet();
+
+      final Map<String, Map<String, dynamic>> merged = {};
+      int ddmKept = 0;
+
+      final fFile = await _friendsJsonFile();
+      if (await fFile.exists()) {
+        final raw = await fFile.readAsString();
+        if (raw.trim().isNotEmpty) {
+          final decoded = jsonDecode(raw);
+          if (decoded is Iterable) {
+            for (final item in decoded) {
+              if (item is Map) {
+                final id = (item['id'] ?? '').toString().trim().toUpperCase();
+                final name = (item['name'] ?? id).toString().trim();
+                if (id.isEmpty && name.isEmpty) continue;
+                final key = (id.isNotEmpty ? id : name).toUpperCase();
+                final blockedLocally = _isBlockedLocally(name, id);
+                final wantsDdm = item['deadManSwitchEnabled'] == true;
+                final keepDdm = !blockedLocally &&
+                    item['friendBlockedMe'] != true &&
+                    wantsDdm &&
+                    ddmKept < _maxDdmFriends;
+                if (keepDdm) ddmKept++;
+
+                merged[key] = {
+                  'id': id.isNotEmpty
+                      ? id
+                      : 'NS-${(key.hashCode.abs() % 9000) + 1000}',
+                  'name': name.isNotEmpty ? name : id,
+                  'radarOpen': blockedLocally
+                      ? false
+                      : (item['canSeeMeOnRadar'] is bool
+                          ? item['canSeeMeOnRadar'] == true
+                          : (openRadar.contains(_normKey(name)) ||
+                              openRadar.contains(_normKey(id)))),
+                  'friendAllowedMe':
+                      !blockedLocally && (item['friendAllowedMe'] != false),
+                  'friendBlockedMe': item['friendBlockedMe'] == true,
+                  'sosEnabled': !blockedLocally && (item['sosEnabled'] == true),
+                  'deadManSwitchEnabled': keepDdm,
+                };
+              }
+            }
+          }
+        }
+      }
+
+      final prefFriends = prefs.getStringList('elnaseh_friends_list_v1') ?? [];
+      for (final rawFriend in prefFriends) {
+        final name = rawFriend.toString().trim();
+        if (name.isEmpty) continue;
+        final key = name.toUpperCase();
+        if (!merged.containsKey(key) && !_isBlockedLocally(name, key)) {
+          merged[key] = {
+            'id': key.startsWith('NS-') ? key : 'FR-$key',
+            'name': name,
+            'radarOpen': openRadar.contains(_normKey(name)),
+            'friendAllowedMe': true,
+            'friendBlockedMe': false,
+            'sosEnabled': false,
+            'deadManSwitchEnabled': false,
+          };
+        }
+      }
+
+      final syncSvc = FriendSyncService.instance;
+      for (final rawId in syncSvc.radarFriendIds) {
+        final id = rawId.toString().trim().toUpperCase();
+        if (id.isEmpty) continue;
+        if (!merged.containsKey(id) && !_isBlockedLocally(id, id)) {
+          merged[id] = {
+            'id': id,
+            'name': id,
+            'radarOpen': true,
+            'friendAllowedMe': true,
+            'friendBlockedMe': false,
+            'sosEnabled': false,
+            'deadManSwitchEnabled': false,
+          };
+        }
+      }
+
+      final rawRequests = prefs.getString('elnaseh_friend_requests_v1');
+      _friendRequests.clear();
+      if (rawRequests != null && rawRequests.trim().isNotEmpty) {
+        final decodedReq = jsonDecode(rawRequests);
+        if (decodedReq is Iterable) {
+          for (final m in decodedReq) {
+            if (m is Map) {
+              final copy = Map<String, dynamic>.from(m);
+              copy['createdAtMs'] ??= DateTime.now().millisecondsSinceEpoch;
+              if (!_isExpiredRequest(copy)) {
+                _friendRequests.add(copy);
+              }
+            }
+          }
+        }
+      }
+
+      final rawMessages = prefs.getString('elnaseh_peer_messages_v1');
+      _messagesByPeer.clear();
+      if (rawMessages != null && rawMessages.trim().isNotEmpty) {
+        final decodedMsgs = jsonDecode(rawMessages);
+        if (decodedMsgs is Map) {
+          decodedMsgs.forEach((k, v) {
+            if (v is Iterable) {
+              _messagesByPeer[k.toString()] = v
+                  .whereType<Map>()
+                  .map((item) => Map<String, dynamic>.from(item))
+                  .toList();
+            }
+          });
+        }
+      }
+
+      _friends
+        ..clear()
+        ..addAll(merged.values)
+        ..sort((a, b) => _normKey((a['name'] ?? '').toString())
+            .compareTo(_normKey((b['name'] ?? '').toString())));
+
+      await _refreshPeerRadarStatuses();
+      await _persistAndSync(syncCloud: true);
+
+      _startIncomingRequestsListener();
+      _startOutgoingRequestsListener();
+    } catch (e) {
+      debugPrint('_loadData error: $e');
+    }
+
+    if (mounted) setState(() => _loading = false);
+  }
+
+  void _startIncomingRequestsListener() {
+    final docKey = _normKey(_accountName);
+    if (docKey.isEmpty) return;
+    unawaited(_incomingReqSub?.cancel());
+    _incomingReqSub = FirebaseFirestore.instance
+        .collection('elnaseh_usernames')
+        .doc(docKey)
+        .collection('friend_requests')
+        .snapshots()
+        .listen((snap) {
+      if (!mounted) return;
+      bool changed = false;
+      for (final doc in snap.docs) {
+        final data = doc.data();
+        final fromId = (data['fromId'] ?? '').toString().trim().toUpperCase();
+        final fromName = (data['fromName'] ?? '').toString().trim();
+        if (fromName.isEmpty && fromId.isEmpty) continue;
+        if (_isBlockedLocally(fromName, fromId)) continue;
+
+        final exists = _friendRequests.any((r) =>
+            _normKey((r['name'] ?? '').toString()) == _normKey(fromName) ||
+            (fromId.isNotEmpty &&
+                (r['id'] ?? '').toString().toUpperCase() == fromId));
+        if (!exists) {
+          _friendRequests.add({
+            'id': fromId,
+            'name': fromName,
+            'outgoing': false,
+            'createdAtMs': DateTime.now().millisecondsSinceEpoch,
+          });
+          changed = true;
+        }
+      }
+      if (changed) {
+        setState(() {});
+        unawaited(_persistAndSync(syncCloud: false));
+      }
+    }, onError: (Object e) {
+      debugPrint('_startIncomingRequestsListener error: $e');
+    });
+  }
+
+  void _startOutgoingRequestsListener() {
+    unawaited(_requestsSub?.cancel());
+    if (_accountId.trim().isEmpty) return;
+    final myUpperId = _accountId.trim().toUpperCase();
+
+    _requestsSub = FirebaseFirestore.instance
+        .collectionGroup('friend_requests')
+        .where('fromId', isEqualTo: myUpperId)
+        .snapshots()
+        .listen((snap) {
+      if (!mounted) return;
+      final activeTargetKeys = <String>{};
+      for (final doc in snap.docs) {
+        final parentUserDoc = doc.reference.parent.parent;
+        if (parentUserDoc != null) {
+          activeTargetKeys.add(_normKey(parentUserDoc.id));
+        }
+      }
+
+      bool changed = false;
+      final remaining = <Map<String, dynamic>>[];
+      for (final req in _friendRequests) {
+        final isOutgoing = req['outgoing'] == true;
+        if (!isOutgoing) {
+          remaining.add(req);
+          continue;
+        }
+        final reqName = (req['name'] ?? '').toString().trim();
+        final reqId = (req['id'] ?? '').toString().trim().toUpperCase();
+        final stillPending = activeTargetKeys.contains(_normKey(reqName));
+
+        if (!stillPending && (reqName.isNotEmpty || reqId.isNotEmpty)) {
+          final alreadyFriend = _friends.any(
+            (f) =>
+                (reqId.isNotEmpty &&
+                    (f['id'] ?? '').toString().toUpperCase() == reqId) ||
+                _normKey((f['name'] ?? '').toString()) == _normKey(reqName),
+          );
+          if (!alreadyFriend && !_isBlockedLocally(reqName, reqId)) {
+            _friends.add({
+              'id': reqId,
+              'name': reqName.isNotEmpty ? reqName : reqId,
+              'radarOpen': true,
+              'friendAllowedMe': true,
+              'friendBlockedMe': false,
+              'sosEnabled': false,
+              'deadManSwitchEnabled': false,
+            });
+          }
+          changed = true;
+        } else {
+          remaining.add(req);
+        }
+      }
+
+      if (changed) {
+        _friendRequests
+          ..clear()
+          ..addAll(remaining);
+        _friends.sort((a, b) => _normKey((a['name'] ?? '').toString())
+            .compareTo(_normKey((b['name'] ?? '').toString())));
+        if (mounted) setState(() {});
+        unawaited(_persistAndSync(syncCloud: true));
+      }
+    }, onError: (Object e) {
+      debugPrint('_startOutgoingRequestsListener error: $e');
+    });
+  }
+
+  Future<void> _persistAndSync({bool syncCloud = true}) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final names = _friends
+          .map((e) => (e['name'] ?? '').toString().trim())
+          .where((e) => e.isNotEmpty)
+          .toList();
+      final openNames = _friends
+          .where((e) => e['radarOpen'] == true)
+          .map((e) => (e['name'] ?? '').toString().trim())
+          .where((e) => e.isNotEmpty)
+          .toList();
+      final allowedIds = _friends
+          .where((e) => e['radarOpen'] == true)
+          .map((e) => (e['id'] ?? '').toString().trim().toUpperCase())
+          .where((e) => e.isNotEmpty)
+          .toList();
+      final sosIds = _friends
+          .where((e) => e['sosEnabled'] == true)
+          .map((e) => (e['id'] ?? '').toString().trim().toUpperCase())
+          .where((e) => e.isNotEmpty)
+          .toList();
+      final ddmIds = _friends
+          .where((e) => e['deadManSwitchEnabled'] == true)
+          .map((e) => (e['id'] ?? '').toString().trim().toUpperCase())
+          .where((e) => e.isNotEmpty)
+          .take(_maxDdmFriends)
+          .toList();
+
+      await prefs.setStringList('elnaseh_friends_list_v1', names);
+      await prefs.setStringList('elnaseh_radar_open_friends_v1', openNames);
+      await prefs.setStringList('allowedRadarFriendIds', allowedIds);
+      await prefs.setString('elnaseh_blocked_users_v2', jsonEncode(_blocked));
+      await prefs.setString(
+          'elnaseh_friend_requests_v1', jsonEncode(_friendRequests));
+      await prefs.setString(
+          'elnaseh_peer_messages_v1', jsonEncode(_messagesByPeer));
+
+      final fFile = await _friendsJsonFile();
+      final jsonList = _friends
+          .map((e) => {
+                'id': e['id'],
+                'name': e['name'],
+                'canSeeMeOnRadar': e['radarOpen'] == true,
+                'friendAllowedMe': e['friendAllowedMe'] != false,
+                'friendBlockedMe': e['friendBlockedMe'] == true,
+                'sosEnabled': e['sosEnabled'] == true,
+                'deadManSwitchEnabled': e['deadManSwitchEnabled'] == true,
+                'blocked': false,
+              })
+          .toList();
+      await fFile.writeAsString(jsonEncode(jsonList), flush: true);
+
+      final syncSvc = FriendSyncService.instance;
+      if (_accountId.isNotEmpty || _accountName.isNotEmpty) {
+        syncSvc.updateAccountIdentity(
+          accountId: _accountId,
+          accountName: _accountName,
+        );
+      }
+      final payload = _friends.map((e) {
+        final id = (e['id'] ?? '').toString().toUpperCase();
+        final visibleNow = _isFriendRadarOpenForMe(e);
+        return {
+          'id': id,
+          'name': e['name'],
+          'radarVisible': visibleNow,
+          'friendAllowedMe': e['friendAllowedMe'] != false,
+          'sosEnabled': e['sosEnabled'] == true,
+          'deadManSwitchEnabled': e['deadManSwitchEnabled'] == true,
+        };
+      }).toList();
+      await syncSvc.syncFriendsToRadar(
+        externalFriends: payload.isEmpty ? null : payload,
+      );
+
+      if (syncCloud) {
+        final docKey = _normKey(_accountName);
+        if (docKey.isNotEmpty) {
+          await FirebaseFirestore.instance
+              .collection('elnaseh_usernames')
+              .doc(docKey)
+              .set({
+            'userId': _accountId,
+            'displayName': _accountName,
+            'normalizedName': docKey,
+            'radarVisibilityMode': _visibilityMode,
+            'allowedRadarFriendIds': allowedIds,
+            'allowedRadarFriendNames':
+                openNames.map((e) => _normKey(e)).toList(),
+            'blockedUsers': _blocked
+                .expand((b) => [
+                      if ((b['name'] ?? '').isNotEmpty) _normKey(b['name']!),
+                      if ((b['id'] ?? '').isNotEmpty) _normKey(b['id']!),
+                    ])
+                .toList(),
+            'sosFriendIds': sosIds,
+            'ddmFriendIds': ddmIds,
+            'updatedAt': FieldValue.serverTimestamp(),
+          }, SetOptions(merge: true)).timeout(const Duration(seconds: 5));
+        }
+      }
+    } catch (e) {
+      debugPrint('_persistAndSync error: $e');
+    }
+  }
+
+  Future<Map<String, dynamic>?> _findRealAccountByQuery(
+      String rawQuery) async {
+    final q = rawQuery.trim();
+    if (q.isEmpty) return null;
+    final norm = _normKey(q);
+    final upper = q.toUpperCase();
+
+    if (_isBlockedLocally(q, upper)) return null;
+
+    final localMatches = <MapEntry<int, Map<String, dynamic>>>[];
+    for (final f in _friends) {
+      final name = (f['name'] ?? '').toString().trim();
+      final id = (f['id'] ?? '').toString().trim().toUpperCase();
+      if (_isBlockedLocally(name, id) || f['friendBlockedMe'] == true) {
+        continue;
+      }
+      final score = _rankMatch(query: q, name: name, id: id);
+      if (score >= 0) {
+        localMatches.add(MapEntry(score, {
+          'id': id,
+          'name': name.isNotEmpty ? name : id,
+          'inFriends': true,
+        }));
+      }
+    }
+    if (localMatches.isNotEmpty) {
+      localMatches.sort((a, b) => b.key.compareTo(a.key));
+      return localMatches.first.value;
+    }
+
+    try {
+      final db = FirebaseFirestore.instance;
+      final byDoc = await db
+          .collection('elnaseh_usernames')
+          .doc(norm)
+          .get()
+          .timeout(const Duration(seconds: 5));
+      if (byDoc.exists && byDoc.data() != null) {
+        final d = byDoc.data()!;
+        final id = (d['userId'] ?? '').toString().trim().toUpperCase();
+        final name = (d['displayName'] ?? q).toString().trim();
+        final blockedNames = (d['blockedUsers'] is Iterable)
+            ? (d['blockedUsers'] as Iterable)
+                .map((e) => _normKey(e.toString()))
+                .toSet()
+            : <String>{};
+        final blockedByPeer =
+            (_normKey(_accountName).isNotEmpty &&
+                    blockedNames.contains(_normKey(_accountName))) ||
+                (_normKey(_accountId).isNotEmpty &&
+                    blockedNames.contains(_normKey(_accountId)));
+
+        if (!blockedByPeer && !_isBlockedLocally(name, id)) {
+          return {
+            'id': id,
+            'name': name.isNotEmpty ? name : q,
+            'inFriends': false,
+          };
+        }
+      }
+
+      final byId = await db
+          .collection('elnaseh_usernames')
+          .where('userId', isEqualTo: upper)
+          .limit(1)
+          .get()
+          .timeout(const Duration(seconds: 5));
+      if (byId.docs.isNotEmpty) {
+        final d = byId.docs.first.data();
+        final id = (d['userId'] ?? '').toString().trim().toUpperCase();
+        final name = (d['displayName'] ?? q).toString().trim();
+        final blockedNames = (d['blockedUsers'] is Iterable)
+            ? (d['blockedUsers'] as Iterable)
+                .map((e) => _normKey(e.toString()))
+                .toSet()
+            : <String>{};
+        final blockedByPeer =
+            (_normKey(_accountName).isNotEmpty &&
+                    blockedNames.contains(_normKey(_accountName))) ||
+                (_normKey(_accountId).isNotEmpty &&
+                    blockedNames.contains(_normKey(_accountId)));
+
+        if (!blockedByPeer && !_isBlockedLocally(name, id)) {
+          return {
+            'id': id,
+            'name': name.isNotEmpty ? name : q,
+            'inFriends': false,
+          };
+        }
+      }
+    } catch (e) {
+      debugPrint('_findRealAccountByQuery error: $e');
+    }
+
+    return null;
+  }
+
+  Future<void> _openPeerChatSheet({
+    required String peerName,
+    required String peerId,
+  }) async {
+    final cleanName = peerName.trim();
+    final cleanId = peerId.trim().toUpperCase();
+    if (_isBlockedLocally(cleanName, cleanId)) {
+      _setLookupNotice('المراسلة متوقفة بسبب الحظر المتبادل', isError: true);
+      return;
+    }
+
+    final tKey = _peerThreadKey(name: cleanName, id: cleanId);
+
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => _PeerChatScreen(
+          accountId: _accountId,
+          accountName: _accountName,
+          peerName: cleanName,
+          peerId: cleanId,
+          bgDark: _bgDark,
+          surfaceDark: _surfaceDark,
+          cardDark: _cardDark,
+          accentBlue: _accentBlue,
+          accentCyan: _accentCyan,
+          accentRed: _accentRed,
+          threadKey: tKey,
+          initialLocalMessages:
+              List<Map<String, dynamic>>.from(_messagesByPeer[tKey] ?? const []),
+          isBlockedCheck: () => _isBlockedLocally(cleanName, cleanId),
+          onMessagesUpdated: (threadKey, updatedMessages) {
+            if (!mounted) return;
+            final merged = _mergeMessages(
+              _messagesByPeer[threadKey] ?? [],
+              List<Map<String, dynamic>>.from(updatedMessages),
+            );
+            _messagesByPeer[threadKey] = merged;
+            unawaited(_persistAndSync(syncCloud: false));
+          },
+          onNotice: (msg, {bool isError = false}) {
+            _setLookupNotice(msg, isError: isError);
+          },
+          avatarBuilder: (label) => _buildAvatarBadge(label),
+          registerIncomingMeshCallback: (cb) {
+            _onIncomingMeshForOpenChat = cb;
+          },
+        ),
+      ),
+    );
+    _onIncomingMeshForOpenChat = null;
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _showFoundAccountDialog(Map<String, dynamic> found) async {
+    final name = (found['name'] ?? '').toString().trim();
+    final id = (found['id'] ?? '').toString().trim().toUpperCase();
+    final inFriends = found['inFriends'] == true;
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => Directionality(
+        textDirection: TextDirection.rtl,
+        child: AlertDialog(
+          backgroundColor: _cardDark,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(18),
+            side: BorderSide(color: _accentCyan.withOpacity(0.35)),
+          ),
+          title: Row(
+            children: [
+              _buildAvatarBadge(name.isNotEmpty ? name : id),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      name.isNotEmpty ? name : id,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 16,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    if (id.isNotEmpty)
+                      Text(
+                        id,
+                        style: const TextStyle(
+                          color: _accentCyan,
+                          fontSize: 12,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          content: Text(
+            inFriends ? 'الحساب ضمن قائمة الأصدقاء' : 'تم العثور على الحساب',
+            style: const TextStyle(
+              color: _accentGreen,
+              fontSize: 12.5,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text(
+                'إغلاق',
+                style: TextStyle(color: Colors.white54),
+              ),
+            ),
+            TextButton(
+              onPressed: () async {
+                Navigator.pop(ctx);
+                await _openPeerChatSheet(peerName: name, peerId: id);
+              },
+              child: const Text(
+                'مراسلة',
+                style: TextStyle(color: _accentBlue),
+              ),
+            ),
+            if (!inFriends)
+              ElevatedButton(
+                style: ElevatedButton.styleFrom(backgroundColor: _accentRed),
+                onPressed: () async {
+                  Navigator.pop(ctx);
+                  _quickAddCtrl.text = name.isNotEmpty ? name : id;
+                  await _sendFriendRequest();
+                },
+                child: const Text(
+                  'إرسال طلب',
+                  style: TextStyle(color: Colors.white),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _lookupAccountOnEnter([String? submittedValue]) async {
+    if (_lookupBusy) return;
+    final raw = (submittedValue ?? _quickAddCtrl.text).trim();
+    if (raw.isEmpty) {
+      _setLookupNotice('الحساب غير موجود', isError: true);
+      return;
+    }
+
+    setState(() => _lookupBusy = true);
+    final found = await _findRealAccountByQuery(raw);
+    if (!mounted) return;
+    setState(() => _lookupBusy = false);
+
+    if (found == null) {
+      _setLookupNotice('الحساب غير موجود', isError: true);
+      return;
+    }
+
+    final foundName = (found['name'] ?? raw).toString();
+    final foundId = (found['id'] ?? '').toString();
+    _setLookupNotice(
+      foundId.isNotEmpty
+          ? 'تم العثور على الحساب: $foundName ($foundId)'
+          : 'تم العثور على الحساب: $foundName',
+      isError: false,
+    );
+    await _showFoundAccountDialog(found);
+  }
+
+  Future<void> _sendFriendRequest() async {
+    if (_lookupBusy) return;
+    final now = DateTime.now();
+    if (_lastRequestActionAt != null &&
+        now.difference(_lastRequestActionAt!) <
+            const Duration(milliseconds: 900)) {
+      return;
+    }
+    _lastRequestActionAt = now;
+
+    final raw = _quickAddCtrl.text.trim();
+    if (raw.isEmpty) {
+      _setLookupNotice('الحساب غير موجود', isError: true);
+      return;
+    }
+    final upper = raw.toUpperCase();
+    if (_isBlockedLocally(raw, upper)) {
+      _setLookupNotice('الحساب غير موجود', isError: true);
+      return;
+    }
+
+    setState(() => _lookupBusy = true);
+    final found = await _findRealAccountByQuery(raw);
+    if (!mounted) return;
+    setState(() => _lookupBusy = false);
+
+    if (found == null) {
+      _setLookupNotice('الحساب غير موجود', isError: true);
+      return;
+    }
+
+    final resolvedName = (found['name'] ?? raw).toString().trim();
+    final resolvedId = (found['id'] ?? '').toString().trim().toUpperCase();
+
+    final alreadyFriend = _friends.any(
+      (f) =>
+          _normKey((f['name'] ?? '').toString()) == _normKey(resolvedName) ||
+          (resolvedId.isNotEmpty &&
+              (f['id'] ?? '').toString().toUpperCase() == resolvedId),
+    );
+    if (alreadyFriend) {
+      _setLookupNotice('الحساب موجود بالفعل في قائمة الأصدقاء');
+      return;
+    }
+
+    final existsReq = _friendRequests.any(
+      (r) =>
+          _normKey((r['name'] ?? '').toString()) == _normKey(resolvedName) ||
+          (resolvedId.isNotEmpty &&
+              (r['id'] ?? '').toString().toUpperCase() == resolvedId),
+    );
+
+    if (existsReq) {
+      _setLookupNotice('يوجد طلب صداقة بالفعل مع هذا الحساب');
+      return;
+    }
+
+    final targetDocKey = _normKey(resolvedName);
+    if (targetDocKey.isNotEmpty && _accountId.isNotEmpty) {
+      try {
+        await FirebaseFirestore.instance
+            .collection('elnaseh_usernames')
+            .doc(targetDocKey)
+            .collection('friend_requests')
+            .doc(_accountId)
+            .set({
+          'fromId': _accountId,
+          'fromName': _accountName,
+          'createdAt': FieldValue.serverTimestamp(),
+        }).timeout(const Duration(seconds: 5));
+      } catch (e) {
+        debugPrint('_sendFriendRequest cloud error: $e');
+      }
+    }
+
+    setState(() {
+      _friendRequests.add({
+        'id': resolvedId,
+        'name': resolvedName,
+        'outgoing': true,
+        'createdAtMs': DateTime.now().millisecondsSinceEpoch,
+      });
+    });
+    _quickAddCtrl.clear();
+    await _persistAndSync(syncCloud: false);
+    _setLookupNotice('تم إرسال طلب صداقة إلى $resolvedName');
+  }
+
+  Future<void> _acceptFriendRequest(Map<String, dynamic> req) async {
+    final name = (req['name'] ?? '').toString().trim();
+    final id = (req['id'] ?? '').toString().trim().toUpperCase();
+    if (name.isEmpty && id.isEmpty) return;
+
+    await _runLocked('friend_req_$id', () async {
+      final myDocKey = _normKey(_accountName);
+      if (myDocKey.isNotEmpty && id.isNotEmpty) {
+        try {
+          await FirebaseFirestore.instance.runTransaction((tx) async {
+            final reqRef = FirebaseFirestore.instance
+                .collection('elnaseh_usernames')
+                .doc(myDocKey)
+                .collection('friend_requests')
+                .doc(id);
+            final reqSnap = await tx.get(reqRef);
+            if (!reqSnap.exists) return;
+            final userRef = FirebaseFirestore.instance
+                .collection('elnaseh_usernames')
+                .doc(myDocKey);
+            final userSnap = await tx.get(userRef);
+            final friends =
+                List<String>.from(userSnap.data()?['friendIds'] ?? []);
+            if (!friends.contains(id)) friends.add(id);
+            tx.delete(reqRef);
+            tx.update(userRef, {
+              'friendIds': friends,
+              'updatedAt': FieldValue.serverTimestamp(),
+            });
+          }).timeout(const Duration(seconds: 5));
+        } catch (e) {
+          debugPrint('_acceptFriendRequest tx error: $e');
+        }
+      }
+
+      if (!mounted) return;
+      setState(() {
+        _friendRequests.remove(req);
+        _blocked.removeWhere((b) =>
+            _normKey(b['name'] ?? '') == _normKey(name) ||
+            (id.isNotEmpty && _normKey(b['id'] ?? '') == _normKey(id)));
+        final exists = _friends.any(
+          (f) =>
+              _normKey((f['name'] ?? '').toString()) == _normKey(name) ||
+              (id.isNotEmpty &&
+                  (f['id'] ?? '').toString().toUpperCase() == id),
+        );
+        if (!exists) {
+          _friends.add({
+            'id': id,
+            'name': name,
+            'radarOpen': true,
+            'friendAllowedMe': true,
+            'friendBlockedMe': false,
+            'sosEnabled': false,
+            'deadManSwitchEnabled': false,
+          });
+          _friends.sort((a, b) => _normKey((a['name'] ?? '').toString())
+              .compareTo(_normKey((b['name'] ?? '').toString())));
+        }
+      });
+      unawaited(_persistAndSync());
+    });
+  }
+
+  Future<void> _rejectFriendRequest(Map<String, dynamic> req) async {
+    final outgoing = req['outgoing'] == true;
+    final name = (req['name'] ?? '').toString().trim();
+    final id = (req['id'] ?? '').toString().trim().toUpperCase();
+
+    await _runLocked('friend_req_$id', () async {
+      try {
+        if (outgoing) {
+          final targetKey = _normKey(name);
+          if (targetKey.isNotEmpty && _accountId.isNotEmpty) {
+            await FirebaseFirestore.instance
+                .collection('elnaseh_usernames')
+                .doc(targetKey)
+                .collection('friend_requests')
+                .doc(_accountId)
+                .delete()
+                .timeout(const Duration(seconds: 4));
+          }
+        } else {
+          final myDocKey = _normKey(_accountName);
+          final fromDocId = id.isNotEmpty ? id : _normKey(name);
+          if (myDocKey.isNotEmpty && fromDocId.isNotEmpty) {
+            await FirebaseFirestore.instance
+                .collection('elnaseh_usernames')
+                .doc(myDocKey)
+                .collection('friend_requests')
+                .doc(fromDocId)
+                .delete()
+                .timeout(const Duration(seconds: 4));
+          }
+        }
+      } catch (e) {
+        debugPrint('_rejectFriendRequest error: $e');
+      }
+
+      if (!mounted) return;
+      setState(() {
+        _friendRequests.remove(req);
+      });
+      unawaited(_persistAndSync(syncCloud: false));
+    });
+  }
+
+  Future<void> _toggleAllow(Map<String, dynamic> friend) async {
+    final idx = _findFriendIndex(friend);
+    if (idx < 0) return;
+    final bound = _friends[idx];
+    final name = (bound['name'] ?? '').toString();
+    final id = (bound['id'] ?? '').toString().trim().toUpperCase();
+    if (_isBlockedLocally(name, id) || bound['friendBlockedMe'] == true) {
+      _setLookupNotice('ارفع الحظر أولاً لتفعيل السماح', isError: true);
+      return;
+    }
+    await _runLocked('allow_$id', () async {
+      final nextState = !(bound['radarOpen'] == true);
+      if (!mounted) return;
+      setState(() {
+        bound['radarOpen'] = nextState;
+      });
+      await _persistAndSync();
+      _setLookupNotice(
+        nextState ? 'تم تفعيل السماح لـ $name' : 'تم إيقاف السماح عن $name',
+      );
+    });
+  }
+
+  Future<void> _toggleDdm(Map<String, dynamic> friend) async {
+    final idx = _findFriendIndex(friend);
+    if (idx < 0) return;
+    final bound = _friends[idx];
+    final name = (bound['name'] ?? '').toString();
+    final id = (bound['id'] ?? '').toString().trim().toUpperCase();
+    if (_isBlockedLocally(name, id) || bound['friendBlockedMe'] == true) {
+      _setLookupNotice('ارفع الحظر أولاً لتفعيل DDM', isError: true);
+      return;
+    }
+    if (id.isEmpty) {
+      _setLookupNotice('لا يمكن تفعيل DDM بدون معرّف حساب', isError: true);
+      return;
+    }
+
+    await _runLocked('ddm_$id', () async {
+      final currentlyOn = bound['deadManSwitchEnabled'] == true;
+      if (!currentlyOn) {
+        final activeOthers = _countActiveDdm(excludeId: id, clamp: false);
+        if (activeOthers >= _maxDdmFriends) {
+          _setLookupNotice(
+            'الحد الأقصى لـ DDM هو $_maxDdmFriends أصدقاء فقط',
+            isError: true,
+          );
+          return;
+        }
+      }
+
+      if (!mounted) return;
+      setState(() {
+        bound['deadManSwitchEnabled'] = !currentlyOn;
+      });
+      unawaited(_persistAndSync(syncCloud: false));
+
+      final docKey = _normKey(_accountName);
+      if (docKey.isNotEmpty) {
+        try {
+          await FirebaseFirestore.instance.runTransaction((tx) async {
+            final userRef = FirebaseFirestore.instance
+                .collection('elnaseh_usernames')
+                .doc(docKey);
+            final snap = await tx.get(userRef);
+            if (!snap.exists) return;
+            final ddm =
+                List<String>.from(snap.data()?['ddmFriendIds'] ?? []);
+            if (!currentlyOn) {
+              if (!ddm.contains(id)) ddm.add(id);
+            } else {
+              ddm.remove(id);
+            }
+            tx.update(userRef, {
+              'ddmFriendIds': ddm,
+              'updatedAt': FieldValue.serverTimestamp(),
+            });
+          }).timeout(const Duration(seconds: 5));
+        } catch (e) {
+          debugPrint('ddm tx error: $e');
+          if (mounted) {
+            setState(() {
+              bound['deadManSwitchEnabled'] = currentlyOn;
+            });
+          }
+          _setLookupNotice('تعذر تحديث DDM، حاول مرة أخرى', isError: true);
+          return;
+        }
+      }
+
+      final totalNow = _countActiveDdm();
+      _setLookupNotice(
+        !currentlyOn
+            ? 'تم تفعيل DDM لـ $name ($totalNow/$_maxDdmFriends)'
+            : 'تم إيقاف DDM عن $name ($totalNow/$_maxDdmFriends)',
+      );
+    });
+  }
+
+  Future<void> _openMessageForFriend(Map<String, dynamic> friend) async {
+    final idx = _findFriendIndex(friend);
+    final bound = idx >= 0 ? _friends[idx] : friend;
+    final name = (bound['name'] ?? '').toString();
+    final id = (bound['id'] ?? '').toString().trim().toUpperCase();
+    await _openPeerChatSheet(peerName: name, peerId: id);
+  }
+
+  Future<void> _blockFriend(Map<String, dynamic> friend) async {
+    final idx = _findFriendIndex(friend);
+    if (idx < 0) return;
+    final bound = _friends[idx];
+    final name = (bound['name'] ?? '').toString().trim();
+    final id = (bound['id'] ?? '').toString().trim().toUpperCase();
+    final label = name.isNotEmpty ? name : id;
+
+    await _runLocked('block_$id', () async {
+      if (!mounted) return;
+      setState(() {
+        bound['radarOpen'] = false;
+        bound['sosEnabled'] = false;
+        bound['deadManSwitchEnabled'] = false;
+        _friends.removeAt(idx);
+        final already = _blocked.any((b) =>
+            _normKey(b['name'] ?? '') == _normKey(name) ||
+            (id.isNotEmpty && _normKey(b['id'] ?? '') == _normKey(id)));
+        if (!already && (name.isNotEmpty || id.isNotEmpty)) {
+          _blocked.add({'name': name, 'id': id});
+        }
+      });
+      unawaited(_persistAndSync(syncCloud: false));
+
+      final docKey = _normKey(_accountName);
+      if (docKey.isNotEmpty) {
+        try {
+          await FirebaseFirestore.instance.runTransaction((tx) async {
+            final userRef = FirebaseFirestore.instance
+                .collection('elnaseh_usernames')
+                .doc(docKey);
+            final snap = await tx.get(userRef);
+            if (!snap.exists) return;
+            final blocked =
+                List<String>.from(snap.data()?['blockedUsers'] ?? []);
+            final nId = id.toUpperCase();
+            final nName = name.toLowerCase();
+            final alreadyIn = blocked.any((b) =>
+                (nId.isNotEmpty && b.toUpperCase() == nId) ||
+                (nName.isNotEmpty && b.toLowerCase() == nName));
+            if (!alreadyIn) {
+              if (nId.isNotEmpty) blocked.add(nId);
+              if (nName.isNotEmpty) blocked.add(nName);
+              tx.update(userRef, {
+                'blockedUsers': blocked,
+                'updatedAt': FieldValue.serverTimestamp(),
+              });
+            }
+          }).timeout(const Duration(seconds: 5));
+        } catch (e) {
+          debugPrint('block tx error: $e');
+        }
+      }
+
+      _setLookupNotice('تم حظر $label');
+    });
+  }
+
+  Future<void> _unblockUser(Map<String, dynamic> entry) async {
+    final name = (entry['name'] ?? '').toString().trim();
+    final id = (entry['id'] ?? '').toString().trim().toUpperCase();
+
+    await _runLocked('block_$id', () async {
+      if (!mounted) return;
+      setState(() {
+        _blocked.removeWhere((b) =>
+            _normKey(b['name'] ?? '') == _normKey(name) &&
+            _normKey(b['id'] ?? '') == _normKey(id));
+        final displayName = name.isNotEmpty ? name : id;
+        if (displayName.isEmpty) return;
+        final exists = _friends.any(
+          (f) =>
+              _normKey((f['name'] ?? '').toString()) ==
+                  _normKey(displayName) ||
+              (id.isNotEmpty &&
+                  (f['id'] ?? '').toString().toUpperCase() == id.toUpperCase()),
+        );
+        if (!exists) {
+          _friends.add({
+            'id': id,
+            'name': displayName,
+            'radarOpen': false,
+            'friendAllowedMe': true,
+            'friendBlockedMe': false,
+            'sosEnabled': false,
+            'deadManSwitchEnabled': false,
+          });
+        }
+      });
+      unawaited(_persistAndSync(syncCloud: false));
+
+      final docKey = _normKey(_accountName);
+      if (docKey.isNotEmpty) {
+        try {
+          await FirebaseFirestore.instance.runTransaction((tx) async {
+            final userRef = FirebaseFirestore.instance
+                .collection('elnaseh_usernames')
+                .doc(docKey);
+            final snap = await tx.get(userRef);
+            if (!snap.exists) return;
+            final blocked =
+                List<String>.from(snap.data()?['blockedUsers'] ?? []);
+            final nId = id.toUpperCase();
+            final nName = name.toLowerCase();
+            blocked.removeWhere((b) =>
+                (nId.isNotEmpty && b.toUpperCase() == nId) ||
+                (nName.isNotEmpty && b.toLowerCase() == nName));
+            tx.update(userRef, {
+              'blockedUsers': blocked,
+              'updatedAt': FieldValue.serverTimestamp(),
+            });
+          }).timeout(const Duration(seconds: 5));
+        } catch (e) {
+          debugPrint('unblock tx error: $e');
+        }
+      }
+
+      await _refreshPeerRadarStatuses();
+      unawaited(_persistAndSync(syncCloud: true));
+      _setLookupNotice('تم فك الحظر عن ${name.isNotEmpty ? name : id}');
+    });
+  }
+
+  Future<void> _changeVisibilityMode(String mode) async {
+    await _runLocked('visibility', () async {
+      if (!mounted) return;
+      setState(() => _visibilityMode = mode);
+      await _persistAndSync();
+      _setLookupNotice('تم تغيير وضع الظهور إلى: ${_visibilityLabel(mode)}');
+    });
+  }
+
+  String _visibilityLabel(String mode) {
+    switch (mode) {
+      case 'none':
+        return 'لا أحد';
+      case 'selected':
+        return 'المحددون فقط';
+      default:
+        return 'الجميع';
+    }
+  }
+
+  Widget _buildAvatarBadge(String label, {Color borderColor = _accentCyan}) {
+    final clean = label.trim();
+    final initial = clean.isNotEmpty ? clean.characters.first : '?';
+    return Container(
+      padding: const EdgeInsets.all(1.5),
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        border: Border.all(color: borderColor.withOpacity(0.55), width: 1.2),
+      ),
+      child: CircleAvatar(
+        radius: 21,
+        backgroundColor: _accentBlue.withOpacity(0.22),
+        child: Text(
+          initial,
+          style: const TextStyle(
+            color: Colors.white,
+            fontSize: 16,
+            fontWeight: FontWeight.bold,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildMetricChip(String label, Color color) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+      decoration: BoxDecoration(
+        color: color.withOpacity(0.12),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: color.withOpacity(0.35)),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(
+          color: color,
+          fontSize: 11,
+          fontWeight: FontWeight.bold,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildVisibilitySelector() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(14, 2, 14, 6),
+      child: Row(
+        children: [
+          const Text(
+            'الظهور على الرادار:',
+            style: TextStyle(color: Colors.white70, fontSize: 12),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: SegmentedButton<String>(
+              style: SegmentedButton.styleFrom(
+                backgroundColor: _cardDark,
+                foregroundColor: Colors.white70,
+                selectedForegroundColor: Colors.white,
+                selectedBackgroundColor: _accentCyan.withOpacity(0.28),
+                side: const BorderSide(color: Colors.white24),
+                textStyle: const TextStyle(fontSize: 11.5),
+                visualDensity: VisualDensity.compact,
+              ),
+              segments: const [
+                ButtonSegment(value: 'all', label: Text('الجميع')),
+                ButtonSegment(value: 'selected', label: Text('محددون')),
+                ButtonSegment(value: 'none', label: Text('لا أحد')),
+              ],
+              selected: {_visibilityMode},
+              onSelectionChanged: (s) =>
+                  unawaited(_changeVisibilityMode(s.first)),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildFriendsList({required bool onlyRadarOpen}) {
+    final q = _searchQuery.trim();
+    final scored = <MapEntry<int, Map<String, dynamic>>>[];
+
+    for (final f in _friends) {
+      final name = (f['name'] ?? '').toString();
+      final id = (f['id'] ?? '').toString();
+      if (_isBlockedLocally(name, id) || f['friendBlockedMe'] == true) {
+        continue;
+      }
+      final radarVisible = _isFriendRadarOpenForMe(f);
+      if (onlyRadarOpen && !radarVisible) {
+        continue;
+      }
+      if (q.isEmpty) {
+        scored.add(MapEntry(0, f));
+      } else {
+        final rank = _rankMatch(query: q, name: name, id: id);
+        if (rank >= 0) {
+          scored.add(MapEntry(rank, f));
+        }
+      }
+    }
+
+    if (q.isNotEmpty) {
+      scored.sort((a, b) => b.key.compareTo(a.key));
+    }
+    final items = scored.map((e) => e.value).toList();
+
+    if (items.isEmpty) {
+      return Center(
+        child: Text(
+          onlyRadarOpen
+              ? 'لا يوجد أصدقاء ظاهرون على الرادار حالياً'
+              : 'لا توجد حسابات مطابقة في القائمة',
+          style: const TextStyle(color: Colors.white54, fontSize: 13),
+        ),
+      );
+    }
+
+    return ListView.separated(
+      padding: const EdgeInsets.fromLTRB(14, 10, 14, 20),
+      itemCount: items.length,
+      separatorBuilder: (_, __) => const SizedBox(height: 10),
+      itemBuilder: (_, idx) {
+        final item = items[idx];
+        final name = (item['name'] ?? '').toString();
+        final id = (item['id'] ?? '').toString();
+        final allowOn = item['radarOpen'] == true;
+        final ddmOn = item['deadManSwitchEnabled'] == true;
+        final msgCount =
+            (_messagesByPeer[_peerThreadKey(name: name, id: id)] ?? const [])
+                .length;
+
+        return Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: _cardDark,
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(
+              color: ddmOn
+                  ? _accentAmber.withOpacity(0.45)
+                  : (allowOn
+                      ? _accentCyan.withOpacity(0.22)
+                      : Colors.white10),
+            ),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  _buildAvatarBadge(
+                    name,
+                    borderColor: ddmOn ? _accentAmber : _accentCyan,
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 14.5,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                        if (id.isNotEmpty)
+                          Text(
+                            id,
+                            style: const TextStyle(
+                              color: _accentCyan,
+                              fontSize: 11.5,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                  if (ddmOn) _buildMetricChip('DDM', _accentAmber),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      backgroundColor: _accentRed.withOpacity(0.08),
+                      side: const BorderSide(color: _accentRed),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                    ),
+                    onPressed: () => unawaited(_blockFriend(item)),
+                    icon:
+                        const Icon(Icons.block, size: 15, color: _accentRed),
+                    label: const Text(
+                      'حظر',
+                      style: TextStyle(
+                        color: _accentRed,
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ),
+                  OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      backgroundColor:
+                          allowOn ? _accentCyan.withOpacity(0.1) : null,
+                      side: BorderSide(
+                        color: allowOn ? _accentCyan : Colors.white24,
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                    ),
+                    onPressed: () => unawaited(_toggleAllow(item)),
+                    icon: Icon(
+                      allowOn ? Icons.check_circle : Icons.radar,
+                      size: 15,
+                      color: allowOn ? _accentCyan : Colors.white54,
+                    ),
+                    label: Text(
+                      allowOn ? 'السماح: مفعل' : 'السماح',
+                      style: TextStyle(
+                        color: allowOn ? _accentCyan : Colors.white70,
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ),
+                  OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      backgroundColor: _accentBlue.withOpacity(0.1),
+                      side: const BorderSide(color: _accentBlue),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                    ),
+                    onPressed: () => unawaited(_openMessageForFriend(item)),
+                    icon: const Icon(
+                      Icons.chat_bubble_outline,
+                      size: 15,
+                      color: _accentBlue,
+                    ),
+                    label: Text(
+                      msgCount > 0 ? 'مراسلة ($msgCount)' : 'مراسلة',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ),
+                  OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      backgroundColor:
+                          ddmOn ? _accentAmber.withOpacity(0.12) : null,
+                      side: BorderSide(
+                        color: ddmOn ? _accentAmber : Colors.white24,
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                    ),
+                    onPressed: () => unawaited(_toggleDdm(item)),
+                    icon: Icon(
+                      ddmOn
+                          ? Icons.health_and_safety
+                          : Icons.health_and_safety_outlined,
+                      size: 15,
+                      color: ddmOn ? _accentAmber : Colors.white54,
+                    ),
+                    label: Text(
+                      ddmOn ? 'DDM: مفعل' : 'DDM',
+                      style: TextStyle(
+                        color: ddmOn ? _accentAmber : Colors.white70,
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildRequestsList() {
+    final q = _searchQuery.trim();
+    final items = _friendRequests.where((req) {
+      if (q.isEmpty) return true;
+      final n = (req['name'] ?? '').toString();
+      final id = (req['id'] ?? '').toString();
+      return _rankMatch(query: q, name: n, id: id) >= 0;
+    }).toList();
+
+    if (items.isEmpty) {
+      return const Center(
+        child: Text(
+          'لا توجد طلبات صداقة حالياً',
+          style: TextStyle(color: Colors.white54, fontSize: 13),
+        ),
+      );
+    }
+
+    return ListView.separated(
+      padding: const EdgeInsets.fromLTRB(14, 10, 14, 20),
+      itemCount: items.length,
+      separatorBuilder: (_, __) => const SizedBox(height: 8),
+      itemBuilder: (_, idx) {
+        final req = items[idx];
+        final name = (req['name'] ?? '').toString();
+        final id = (req['id'] ?? '').toString();
+        final outgoing = req['outgoing'] == true;
+
+        return Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          decoration: BoxDecoration(
+            color: _cardDark,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: Colors.white10),
+          ),
+          child: Row(
+            children: [
+              _buildAvatarBadge(name),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 14,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    if (id.isNotEmpty)
+                      Text(
+                        outgoing
+                            ? '$id • طلب صداقة مرسل'
+                            : '$id • طلب صداقة وارد',
+                        style: const TextStyle(
+                          color: _accentCyan,
+                          fontSize: 11.5,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              if (!outgoing) ...[
+                ElevatedButton(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: _accentBlue,
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 10, vertical: 6),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                  ),
+                  onPressed: () => unawaited(_acceptFriendRequest(req)),
+                  child: const Text(
+                    'قبول',
+                    style: TextStyle(color: Colors.white, fontSize: 11.5),
+                  ),
+                ),
+                const SizedBox(width: 6),
+              ],
+              OutlinedButton(
+                style: OutlinedButton.styleFrom(
+                  side: const BorderSide(color: _accentRed),
+                  padding: const EdgeInsets.symmetric(
+                      horizontal: 10, vertical: 6),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+                onPressed: () => unawaited(_rejectFriendRequest(req)),
+                child: Text(
+                  outgoing ? 'إلغاء' : 'رفض',
+                  style:
+                      const TextStyle(color: _accentRed, fontSize: 11.5),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildBlockedList() {
+    final q = _searchQuery.trim();
+    final items = _blocked.where((b) {
+      if (q.isEmpty) return true;
+      final name = (b['name'] ?? '');
+      final id = (b['id'] ?? '');
+      return _rankMatch(query: q, name: name, id: id) >= 0;
+    }).toList();
+
+    if (items.isEmpty) {
+      return const Center(
+        child: Text(
+          'لا توجد حسابات محظورة',
+          style: TextStyle(color: Colors.white54, fontSize: 13),
+        ),
+      );
+    }
+
+    return ListView.separated(
+      padding: const EdgeInsets.fromLTRB(14, 10, 14, 20),
+      itemCount: items.length,
+      separatorBuilder: (_, __) => const SizedBox(height: 8),
+      itemBuilder: (_, idx) {
+        final b = items[idx];
+        final name = (b['name'] ?? '').toString();
+        final id = (b['id'] ?? '').toString();
+        final label = name.isNotEmpty ? name : id;
+        return Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          decoration: BoxDecoration(
+            color: _cardDark,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: _accentRed.withOpacity(0.28)),
+          ),
+          child: Row(
+            children: [
+              _buildAvatarBadge(label, borderColor: _accentRed),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      label,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 14,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    if (id.isNotEmpty)
+                      Text(
+                        id,
+                        style: const TextStyle(
+                          color: _accentCyan,
+                          fontSize: 11.5,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              OutlinedButton(
+                style: OutlinedButton.styleFrom(
+                  side: const BorderSide(color: _accentCyan),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+                onPressed: () => unawaited(_unblockUser(b)),
+                child: const Text(
+                  'فك الحظر',
+                  style: TextStyle(
+                    color: _accentCyan,
+                    fontSize: 12,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final openCount =
+        _friends.where((f) => _isFriendRadarOpenForMe(f)).length;
+    final ddmCount = _countActiveDdm();
+    final sosCount = _countActiveSos();
+
+    return Directionality(
+      textDirection: TextDirection.rtl,
+      child: Scaffold(
+        backgroundColor: _bgDark,
+        appBar: AppBar(
+          backgroundColor: _surfaceDark,
+          elevation: 0,
+          actions: [
+            IconButton(
+              tooltip: 'تحديث حالة الرادار',
+              icon: const Icon(Icons.refresh, color: _accentCyan),
+              onPressed: () async {
+                setState(() => _loading = true);
+                await _refreshPeerRadarStatuses();
+                await _persistAndSync(syncCloud: false);
+                if (mounted) setState(() => _loading = false);
+              },
+            ),
+          ],
+          title: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (_accountName.isNotEmpty)
+                Text(
+                  _accountName,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 16,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              if (_accountId.isNotEmpty)
+                Text(
+                  _accountId,
+                  style: const TextStyle(color: _accentCyan, fontSize: 11),
+                ),
+            ],
+          ),
+          bottom: TabBar(
+            controller: _tabController,
+            isScrollable: true,
+            indicatorColor: _accentRed,
+            labelColor: Colors.white,
+            unselectedLabelColor: Colors.white54,
+            tabs: [
+              Tab(text: 'الأصدقاء ${_friends.length}'),
+              Tab(text: 'الرادار $openCount'),
+              Tab(text: 'الطلبات ${_friendRequests.length}'),
+              Tab(text: 'المحظورون ${_blocked.length}'),
+            ],
+          ),
+        ),
+        body: _loading
+            ? const Center(
+                child: CircularProgressIndicator(color: _accentCyan))
+            : Column(
+                children: [
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    padding: const EdgeInsets.fromLTRB(14, 10, 14, 4),
+                    child: Row(
+                      children: [
+                        _buildMetricChip(
+                          'DDM $ddmCount/$_maxDdmFriends',
+                          _accentAmber,
+                        ),
+                        const SizedBox(width: 8),
+                        _buildMetricChip(
+                          'الاستغاثة $sosCount (مفتوح)',
+                          _accentRed,
+                        ),
+                        const SizedBox(width: 8),
+                        _buildMetricChip(
+                          'المحظورون ${_blocked.length}',
+                          _accentCyan,
+                        ),
+                      ],
+                    ),
+                  ),
+                  _buildVisibilitySelector(),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(14, 6, 14, 6),
+                    child: TextField(
+                      controller: _searchCtrl,
+                      onChanged: (v) => setState(() => _searchQuery = v),
+                      style: const TextStyle(
+                          color: Colors.white, fontSize: 13),
+                      decoration: InputDecoration(
+                        isDense: true,
+                        hintText: 'بحث بالاسم أو المعرّف...',
+                        hintStyle: const TextStyle(color: Colors.white38),
+                        prefixIcon:
+                            const Icon(Icons.search, color: Colors.white54),
+                        suffixIcon: _searchQuery.isNotEmpty
+                            ? IconButton(
+                                icon: const Icon(Icons.clear,
+                                    color: Colors.white54, size: 18),
+                                onPressed: () {
+                                  _searchCtrl.clear();
+                                  setState(() => _searchQuery = '');
+                                },
+                              )
+                            : null,
+                        filled: true,
+                        fillColor: _cardDark,
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(12),
+                          borderSide: BorderSide.none,
+                        ),
+                      ),
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(14, 2, 14, 6),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: _quickAddCtrl,
+                            textInputAction: TextInputAction.search,
+                            onSubmitted: (val) =>
+                                unawaited(_lookupAccountOnEnter(val)),
+                            style: const TextStyle(
+                                color: Colors.white, fontSize: 13),
+                            decoration: InputDecoration(
+                              isDense: true,
+                              hintText:
+                                  'إرسال طلب صداقة (اسم أو معرّف)...',
+                              hintStyle:
+                                  const TextStyle(color: Colors.white38),
+                              filled: true,
+                              fillColor: _cardDark,
+                              border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(12),
+                                borderSide: BorderSide.none,
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        ElevatedButton(
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: _accentRed,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                          ),
+                          onPressed: _lookupBusy
+                              ? null
+                              : () => unawaited(_sendFriendRequest()),
+                          child: _lookupBusy
+                              ? const SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: Colors.white,
+                                  ),
+                                )
+                              : const Text(
+                                  'إرسال طلب',
+                                  style: TextStyle(
+                                    color: Colors.white,
+                                    fontWeight: FontWeight.bold,
+                                    fontSize: 12,
+                                  ),
+                                ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (_lookupBanner != null)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(14, 2, 14, 6),
+                      child: GestureDetector(
+                        onTap: () {
+                          _bannerTimer?.cancel();
+                          if (mounted) setState(() => _lookupBanner = null);
+                        },
+                        child: Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 8,
+                          ),
+                          decoration: BoxDecoration(
+                            color: (_lookupBannerError
+                                    ? _accentRed
+                                    : _accentGreen)
+                                .withOpacity(0.14),
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(
+                              color: (_lookupBannerError
+                                      ? _accentRed
+                                      : _accentGreen)
+                                  .withOpacity(0.42),
+                            ),
+                          ),
+                          child: Text(
+                            _lookupBanner!,
+                            style: TextStyle(
+                              color: _lookupBannerError
+                                  ? _accentRed
+                                  : _accentGreen,
+                              fontSize: 12,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  Expanded(
+                    child: TabBarView(
+                      controller: _tabController,
+                      children: [
+                        _buildFriendsList(onlyRadarOpen: false),
+                        _buildFriendsList(onlyRadarOpen: true),
+                        _buildRequestsList(),
+                        _buildBlockedList(),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+      ),
+    );
+  }
+}
+
+// ============================================================
+// شاشة المحادثة
+// ============================================================
+
+class _PeerChatScreen extends StatefulWidget {
+  final String accountId;
+  final String accountName;
+  final String peerName;
+  final String peerId;
+  final Color bgDark;
+  final Color surfaceDark;
+  final Color cardDark;
+  final Color accentBlue;
+  final Color accentCyan;
+  final Color accentRed;
+  final String threadKey;
+  final List<Map<String, dynamic>> initialLocalMessages;
+  final bool Function() isBlockedCheck;
+  final void Function(
+          String threadKey, List<Map<String, dynamic>> messages)
+      onMessagesUpdated;
+  final void Function(String msg, {bool isError}) onNotice;
+  final Widget Function(String label) avatarBuilder;
+  final void Function(
+    void Function(String threadKey, Map<String, dynamic> message)? cb,
+  )? registerIncomingMeshCallback;
+
+  const _PeerChatScreen({
+    required this.accountId,
+    required this.accountName,
+    required this.peerName,
+    required this.peerId,
+    required this.bgDark,
+    required this.surfaceDark,
+    required this.cardDark,
+    required this.accentBlue,
+    required this.accentCyan,
+    required this.accentRed,
+    required this.threadKey,
+    required this.initialLocalMessages,
+    required this.isBlockedCheck,
+    required this.onMessagesUpdated,
+    required this.onNotice,
+    required this.avatarBuilder,
+    this.registerIncomingMeshCallback,
+  });
+
+  @override
+  State<_PeerChatScreen> createState() => _PeerChatScreenState();
+}
+
+class _PeerChatScreenState extends State<_PeerChatScreen>
+    with WidgetsBindingObserver {
+  final TextEditingController _inputCtrl = TextEditingController();
+  final ScrollController _scrollCtrl = ScrollController();
+  final List<Map<String, dynamic>> _messages = [];
+  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _chatSub;
+  bool _sending = false;
+  bool _startingStream = false;
+  static const _uuid = Uuid();
+
+  bool get _canUseCloud =>
+      widget.peerId.trim().isNotEmpty && widget.accountId.trim().isNotEmpty;
+
+  String get _threadId {
+    final pair = [
+      widget.accountId.trim().toUpperCase(),
+      widget.peerId.trim().toUpperCase(),
+    ]..sort();
+    return pair.join('_');
+  }
+
+  String _fingerprint(Map<String, dynamic> m) {
+    final id = (m['id'] ?? '').toString().trim();
+    if (id.isNotEmpty) return 'id:$id';
+    final f = (m['fromId'] ?? '').toString().toUpperCase();
+    final t = (m['text'] ?? '').toString().trim();
+    final ts = (m['timestampMs'] ?? '').toString();
+    return 'fb:$f|$t|$ts';
+  }
+
+  List<Map<String, dynamic>> _merge(
+      List<Map<String, dynamic>> a, List<Map<String, dynamic>> b) {
+    final map = <String, Map<String, dynamic>>{};
+    for (final m in a) {
+      map[_fingerprint(m)] = Map<String, dynamic>.from(m);
+    }
+    for (final m in b) {
+      final k = _fingerprint(m);
+      if (!map.containsKey(k)) map[k] = Map<String, dynamic>.from(m);
+    }
+    final list = map.values.toList();
+    list.sort((x, y) => ((x['timestampMs'] ?? 0) as int)
+        .compareTo((y['timestampMs'] ?? 0) as int));
+    return list;
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _messages.addAll(widget.initialLocalMessages);
+    widget.registerIncomingMeshCallback?.call((threadKey, msg) {
+      if (!mounted) return;
+      final matchesPeer = threadKey == widget.threadKey ||
+          (widget.peerId.isNotEmpty &&
+              (msg['fromId'] ?? '').toString().toUpperCase() ==
+                  widget.peerId.toUpperCase());
+      if (!matchesPeer) return;
+      final incomingId = (msg['id'] ?? '').toString().trim();
+      if (incomingId.isNotEmpty &&
+          _messages.any((m) => (m['id'] ?? '').toString() == incomingId)) {
+        return;
+      }
+      setState(() {
+        _messages.add(msg);
+      });
+      widget.onMessagesUpdated(widget.threadKey, _messages);
+      _scrollToBottom();
+    });
+    _startChatStream();
+    _scrollToBottom();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      unawaited(_chatSub?.cancel());
+      _chatSub = null;
+    } else if (state == AppLifecycleState.resumed) {
+      if (_chatSub == null && _canUseCloud && !_startingStream) {
+        _startChatStream();
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.registerIncomingMeshCallback?.call(null);
+    WidgetsBinding.instance.removeObserver(this);
+    unawaited(_chatSub?.cancel());
+    _inputCtrl.dispose();
+    _scrollCtrl.dispose();
+    super.dispose();
+  }
+
+  void _scrollToBottom() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_scrollCtrl.hasClients) {
+        _scrollCtrl.animateTo(
+          _scrollCtrl.position.maxScrollExtent,
+          duration: const Duration(milliseconds: 200),
+          curve: Curves.easeOut,
+        );
+      }
+    });
+  }
+
+  void _startChatStream() {
+    if (!_canUseCloud || _startingStream) return;
+    _startingStream = true;
+    unawaited(_chatSub?.cancel());
+    _chatSub = FirebaseFirestore.instance
+        .collection('elnaseh_chats')
+        .doc(_threadId)
+        .collection('messages')
+        .orderBy('createdAt', descending: false)
+        .snapshots()
+        .listen((snap) {
+      if (!mounted) return;
+      final cloudMessages = <Map<String, dynamic>>[];
+      for (final d in snap.docs) {
+        final m = d.data();
+        cloudMessages.add({
+          'id': d.id,
+          'text': (m['text'] ?? '').toString(),
+          'fromId': (m['fromId'] ?? '').toString(),
+          'fromName': (m['fromName'] ?? '').toString(),
+          'time': (m['timeLabel'] ?? '').toString(),
+          'timestampMs': m['timestampMs'] ?? 0,
+        });
+      }
+      final merged = _merge(_messages, cloudMessages);
+      _startingStream = false;
+      setState(() {
+        _messages
+          ..clear()
+          ..addAll(merged);
+      });
+      widget.onMessagesUpdated(widget.threadKey, _messages);
+      _scrollToBottom();
+    }, onError: (Object e) {
+      _startingStream = false;
+      debugPrint('_PeerChatScreen stream error: $e');
+    });
+  }
+
+  Future<void> _sendNow() async {
+    if (_sending) return;
+    final text = _inputCtrl.text.trim();
+    if (text.isEmpty) return;
+
+    if (widget.isBlockedCheck()) {
+      widget.onNotice('المراسلة متوقفة بسبب الحظر المتبادل', isError: true);
+      if (mounted) setState(() {});
+      return;
+    }
+
+    setState(() => _sending = true);
+    final messageId = _uuid.v4();
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final timeLabel = TimeOfDay.now().format(context);
+    final entry = <String, dynamic>{
+      'id': messageId,
+      'text': text,
+      'fromId': widget.accountId,
+      'fromName': widget.accountName,
+      'time': timeLabel,
+      'timestampMs': nowMs,
+    };
+
+    if (mounted) {
+      setState(() => _messages.add(entry));
+    }
+    widget.onMessagesUpdated(widget.threadKey, _messages);
+    _scrollToBottom();
+    _inputCtrl.clear();
+
+    bool meshOk = false;
+    try {
+      if (widget.accountId.isNotEmpty || widget.accountName.isNotEmpty) {
+        FriendSyncService.instance.updateAccountIdentity(
+          accountId: widget.accountId,
+          accountName: widget.accountName,
+        );
+      }
+      meshOk = await FriendSyncService.instance.sendMeshMessage(
+        peerId: widget.peerId,
+        peerName: widget.peerName,
+        text: text,
+      );
+      if (meshOk) entry['via'] = 'mesh';
+    } catch (e) {
+      debugPrint('_PeerChatScreen mesh send error: $e');
+    }
+
+    bool cloudOk = false;
+    try {
+      if (_canUseCloud) {
+        await FirebaseFirestore.instance
+            .collection('elnaseh_chats')
+            .doc(_threadId)
+            .collection('messages')
+            .doc(messageId)
+            .set({
+          'text': text,
+          'fromId': widget.accountId,
+          'fromName': widget.accountName,
+          'timeLabel': timeLabel,
+          'timestampMs': nowMs,
+          'createdAt': FieldValue.serverTimestamp(),
+        }, SetOptions(merge: true)).timeout(const Duration(seconds: 5));
+        cloudOk = true;
+      }
+    } catch (e) {
+      debugPrint('_PeerChatScreen send error: $e');
+    }
+
+    if (!cloudOk && !meshOk && _canUseCloud) {
+      widget.onNotice('تعذر إرسال الرسالة سحابياً، تم حفظها محلياً',
+          isError: true);
+    }
+
+    if (meshOk || cloudOk) {
+      widget.onNotice(
+        'تم إرسال الرسالة إلى ${widget.peerName.isNotEmpty ? widget.peerName : widget.peerId}',
+      );
+    }
+    if (mounted) setState(() => _sending = false);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final blockedNow = widget.isBlockedCheck();
+    final titleText =
+        widget.peerName.isNotEmpty ? widget.peerName : widget.peerId;
+
+    return Directionality(
+      textDirection: TextDirection.rtl,
+      child: Scaffold(
+        backgroundColor: widget.bgDark,
+        resizeToAvoidBottomInset: true,
+        appBar: AppBar(
+          backgroundColor: widget.surfaceDark,
+          elevation: 0,
+          leading: IconButton(
+            icon: const Icon(Icons.arrow_forward, color: Colors.white),
+            onPressed: () => Navigator.pop(context),
+          ),
+          title: Row(
+            children: [
+              widget.avatarBuilder(titleText),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      titleText,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 15,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    if (widget.peerId.isNotEmpty)
+                      Text(
+                        widget.peerId,
+                        style: TextStyle(
+                          color: widget.accentCyan,
+                          fontSize: 11,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+        body: SafeArea(
+          top: false,
+          child: Column(
+            children: [
+              if (blockedNow)
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 8,
+                  ),
+                  color: widget.accentRed.withOpacity(0.18),
+                  child: Text(
+                    'المراسلة متوقفة بسبب الحظر المتبادل',
+                    style: TextStyle(
+                      color: widget.accentRed,
+                      fontSize: 12,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                ),
+              Expanded(
+                child: _messages.isEmpty
+                    ? const Center(
+                        child: Text(
+                          'لا توجد رسائل سابقة مع هذا الحساب',
+                          style: TextStyle(
+                            color: Colors.white38,
+                            fontSize: 13,
+                          ),
+                        ),
+                      )
+                    : ListView.separated(
+                        controller: _scrollCtrl,
+                        padding: const EdgeInsets.fromLTRB(14, 14, 14, 16),
+                        itemCount: _messages.length,
+                        separatorBuilder: (_, __) =>
+                            const SizedBox(height: 8),
+                        itemBuilder: (_, idx) {
+                          final m = _messages[idx];
+                          final fromMe = (m['fromId'] ?? '')
+                                  .toString()
+                                  .toUpperCase() ==
+                              widget.accountId.toUpperCase();
+                          return Align(
+                            alignment: fromMe
+                                ? Alignment.centerLeft
+                                : Alignment.centerRight,
+                            child: Container(
+                              constraints: BoxConstraints(
+                                maxWidth:
+                                    MediaQuery.of(context).size.width * 0.78,
+                              ),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 9,
+                              ),
+                              decoration: BoxDecoration(
+                                color: fromMe
+                                    ? widget.accentBlue.withOpacity(0.26)
+                                    : widget.cardDark,
+                                borderRadius: BorderRadius.circular(14),
+                                border: Border.all(
+                                  color: fromMe
+                                      ? widget.accentBlue.withOpacity(0.45)
+                                      : Colors.white12,
+                                ),
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    (m['text'] ?? '').toString(),
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 13.5,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    (m['time'] ?? '').toString(),
+                                    style: const TextStyle(
+                                      color: Colors.white54,
+                                      fontSize: 10.5,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+              ),
+              Container(
+                color: widget.surfaceDark,
+                padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _inputCtrl,
+                        enabled: !blockedNow && !_sending,
+                        textInputAction: TextInputAction.send,
+                        onSubmitted: (_) => unawaited(_sendNow()),
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 13.5,
+                        ),
+                        decoration: InputDecoration(
+                          isDense: true,
+                          hintText:
+                              blockedNow ? 'المراسلة متوقفة' : 'اكتب رسالتك...',
+                          hintStyle: const TextStyle(color: Colors.white38),
+                          filled: true,
+                          fillColor: widget.cardDark,
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(14),
+                            borderSide: BorderSide.none,
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    ElevatedButton(
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: widget.accentBlue,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 12,
+                        ),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                      ),
+                      onPressed: (blockedNow || _sending)
+                          ? null
+                          : () => unawaited(_sendNow()),
+                      child: _sending
+                          ? const SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: Colors.white,
+                              ),
+                            )
+                          : const Text(
+                              'إرسال',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.bold,
+                                fontSize: 12.5,
+                              ),
+                            ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
